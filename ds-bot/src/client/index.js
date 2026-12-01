@@ -1311,40 +1311,40 @@ export function apply(ctx) {
     // A shadow step can mount "successfully" with nothing registered: when a
     // slot's inject callback throws inside the host, the host cancels the
     // declaration's subscription but the step's disposer still counts the group
-    // as mounted. After the shell goes on, check that its sidebar entry really
-    // landed; remount a few times when it did not (cold start race).
+    // as mounted. Both the sidebar and its dialogs must land for the shell to work.
+    const shellEntries = [['sidebar.workspaces', TeamSidebar], ['shell.overlay', Overlays]]
     let verifyTimer = 0
     let verifyAttempts = 0
-    const verifySidebar = () => {
+    let declarationChecks = 0
+    const verifyShell = () => {
       if (!groupsFor(surface.getSnapshot()).shell) return
-      let landed = false
-      let declared = true
-      try {
-        landed = ctx.slots.entries('sidebar.workspaces').some(entry => entry.component === TeamSidebar)
-        declared = ctx.slots.spec?.('sidebar.workspaces') !== undefined
-      } catch {
-        declared = false
-      }
-      if (landed) return
-      if (!declared) {
-        // The slot itself is not declared yet; keep watching for a while.
-        if (verifyAttempts < 20) {
-          verifyAttempts += 1
-          verifyTimer = setTimeout(verifySidebar, 250)
+      let waiting = false
+      const missing = []
+      for (const [slot, component] of shellEntries) {
+        try {
+          if (ctx.slots.entries(slot).some(entry => entry.component === component)) continue
+          if (ctx.slots.spec?.(slot) !== undefined) missing.push(slot)
+          else waiting = true
+        } catch {
+          waiting = true
         }
-        return
       }
-      if (verifyAttempts >= 3) return
-      verifyAttempts += 1
-      console.warn('[ds-bot] sidebar entry missing after shell mount; remounting')
-      groups.remount('shell')
-      verifyTimer = setTimeout(verifySidebar, 250)
+      if (missing.length > 0 && verifyAttempts < 3) {
+        verifyAttempts += 1
+        console.warn('[ds-bot] shell entries missing after mount; remounting', missing)
+        groups.remount('shell')
+        verifyTimer = setTimeout(verifyShell, 250)
+      } else if (waiting && declarationChecks < 20) {
+        declarationChecks += 1
+        verifyTimer = setTimeout(verifyShell, 250)
+      }
     }
     const reconcile = () => {
       groups.reconcile(groupsFor(surface.getSnapshot()))
       clearTimeout(verifyTimer)
       verifyAttempts = 0
-      verifyTimer = setTimeout(verifySidebar, 250)
+      declarationChecks = 0
+      verifyTimer = setTimeout(verifyShell, 250)
     }
     reconcile()
     if (surface.getSnapshot().mode === 'bot') ensureBotHome()
