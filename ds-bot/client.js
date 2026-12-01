@@ -29748,6 +29748,7 @@ var randomLook = (avoid = {}) => {
 function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCreated, inline = false, initialIsolation = false }) {
   const [look, setLook] = (0, import_react38.useState)(() => randomLook());
   const [image, setImage] = (0, import_react38.useState)(null);
+  const [uploading, setUploading] = (0, import_react38.useState)(false);
   const [library, setLibrary] = (0, import_react38.useState)(false);
   const [name, setName] = (0, import_react38.useState)(start?.name ?? "");
   const [mode, setMode] = (0, import_react38.useState)("model");
@@ -29759,6 +29760,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const [isolation, setIsolation] = (0, import_react38.useState)(initialIsolation);
   const [error, setError] = (0, import_react38.useState)("");
   const fileRef = (0, import_react38.useRef)(null);
+  const photoRequest = (0, import_react38.useRef)(null);
   const frame = (0, import_react38.useRef)(null);
   const localAgents = useLocalAgents(mode === "local");
   const [reading, readModels] = useAgentModels(actions);
@@ -29772,9 +29774,9 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const finalName = name.trim() || fallbackName;
   const clash = roster.bots.some((bot) => bot.name.toLowerCase() === finalName.toLowerCase());
   const problem = nameProblem(finalName);
-  const blocked = busy || clash || Boolean(problem) || local && chosen === "";
+  const blocked = busy || uploading || clash || Boolean(problem) || local && chosen === "";
   const create = async () => {
-    if (blocked) return;
+    if (blocked || photoRequest.current !== null) return;
     setError("");
     setBusy(true);
     try {
@@ -29785,10 +29787,27 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
       setBusy(false);
     }
   };
-  const upload = (file) => {
-    if (!file) return;
+  const chooseImage = (next) => {
+    photoRequest.current = null;
+    setUploading(false);
+    setImage(next);
     setError("");
-    avatarImage(file).then(setImage, (failure) => setError(failure?.message ?? String(failure)));
+  };
+  const upload = async (file) => {
+    if (!file) return;
+    const request = {};
+    photoRequest.current = request;
+    setUploading(true);
+    setError("");
+    try {
+      const next = await avatarImage(file);
+      if (photoRequest.current === request) chooseImage(next);
+    } catch (failure) {
+      if (photoRequest.current !== request) return;
+      photoRequest.current = null;
+      setUploading(false);
+      setError(failure?.message ?? String(failure));
+    }
   };
   const pickAgent = (agent) => {
     setAgentModel(`${agent.route}/default`);
@@ -29819,12 +29838,12 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
         look,
         hasPhoto: Boolean(image),
         onShape: (shape) => {
-          setImage(null);
+          chooseImage(null);
           setOwnLook(true);
           setLook((current) => ({ ...current, shape }));
         },
         onColor: (color) => {
-          setImage(null);
+          chooseImage(null);
           setOwnLook(true);
           setLook((current) => ({ ...current, color }));
         }
@@ -29833,13 +29852,13 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
         "div",
         { className: "bt-actions bt-create-lookbar" },
         (0, import_react38.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
-          setImage(null);
+          chooseImage(null);
           setOwnLook(true);
           setLook((current) => randomLook(current));
         } }, t("Shuffle")),
         (0, import_react38.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => fileRef.current?.click() }, image ? t("Replace photo") : t("Upload photo")),
         (0, import_react38.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", "aria-expanded": library, onClick: () => setLibrary((value) => !value) }, t("Library")),
-        image ? (0, import_react38.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => setImage(null) }, t("Remove photo")) : null,
+        image || uploading ? (0, import_react38.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => chooseImage(null) }, t("Remove photo")) : null,
         (0, import_react38.createElement)("input", { ref: fileRef, type: "file", accept: "image/png,image/jpeg,image/webp,image/gif", hidden: true, onChange: (event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
@@ -29849,7 +29868,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
     ),
     // The library is a block of its own under the look, not a part of the button row.
     library ? (0, import_react38.createElement)(AvatarLibraryPanel, { actions, onPick: (entry) => {
-      setImage(entry.image);
+      chooseImage(entry.image);
       setLibrary(false);
     } }) : null,
     (0, import_react38.createElement)(

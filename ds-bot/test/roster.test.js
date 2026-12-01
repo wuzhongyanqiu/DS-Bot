@@ -28,6 +28,23 @@ function keyed(ctx, stored, records) {
 // Enough of the dsh services for the roster to make Sessions; kickoff messages are dropped.
 // With `keys`, the models' route takes an API key and these are the ones set.
 let rt
+test('an invalid avatar leaves the Bot name and role unchanged', async (t) => {
+  const { call, stop } = start({
+    version: 1,
+    mainBotIds: ['chief'],
+    bots: {
+      chief: { id: 'chief', sessionId: 'chief', name: 'Chief', role: 'Lead', instructions: '', createdAt: 1 },
+    },
+  })
+  t.after(stop)
+  const patch = await call('update-bot', { id: 'chief', name: 'New name', role: 'New role', avatar: { image: 'invalid-format' } })
+  assert.equal(patch.ok, false)
+  assert.match(patch.error.message, /Avatar images must be/)
+  const bot = (await call('state', {})).value.bots.find(bot => bot.id === 'chief')
+  assert.equal(bot.name, 'Chief')
+  assert.equal(bot.role, 'Lead')
+})
+
 function start(team, { models = [], reasoning = {}, archiveError, keys, selection } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-roster-'))
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))

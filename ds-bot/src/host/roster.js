@@ -448,6 +448,7 @@ export function install(rt) {
     if (patch.section !== undefined || patch.sectionId !== undefined) {
       resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
     }
+    const avatar = patch.avatar === undefined ? undefined : cleanAvatar(patch.avatar)
     const browserGrants = patch.browserGrants === undefined ? undefined : cleanBrowserGrants(patch.browserGrants)
     const isolationGrants = patch.isolationGrants === undefined ? undefined : cleanIsolationGrants(patch.isolationGrants)
     // Checked first, so a folder, model or level that does not pass leaves the rest
@@ -509,7 +510,6 @@ export function install(rt) {
       else if (isColor(currentColor(patch.color))) bot.color = currentColor(patch.color)
     }
     if (patch.avatar !== undefined) {
-      const avatar = cleanAvatar(patch.avatar)
       if (avatar) bot.avatar = avatar
       else delete bot.avatar
     }
@@ -583,13 +583,13 @@ export function install(rt) {
   async function setFlags(id, { pinned, hidden, sectionId }) {
     const entry = rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id)
     if (entry === undefined) throw new Error('Unknown conversation')
-    if (typeof pinned === 'boolean') entry.pinned = pinned
-    if (typeof hidden === 'boolean') entry.hidden = hidden
     if (sectionId !== undefined) {
       if (sectionId === null || sectionId === '' || id === state.mainBotIds[0]) delete entry.sectionId
       else if (typeof sectionId === 'string' && (state.sections ?? []).some(sec => sec.id === sectionId)) entry.sectionId = sectionId
       else throw new Error('Unknown section')
     }
+    if (typeof pinned === 'boolean') entry.pinned = pinned
+    if (typeof hidden === 'boolean') entry.hidden = hidden
     await rt.save()
     return entry
   }

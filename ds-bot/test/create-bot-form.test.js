@@ -46,10 +46,21 @@ const react = {
   },
 }
 const dom = new JSDOM('<!doctype html><body></body>')
+const makeCanvas = dom.window.document.createElement.bind(dom.window.document)
+let bitmapRequests = []
+dom.window.document.createElement = (tag) => {
+  if (tag !== 'canvas') return makeCanvas(tag)
+  let photo
+  return {
+    getContext: () => ({ drawImage: bitmap => { photo = bitmap.photo } }),
+    toDataURL: () => `data:image/webp;base64,${photo}`,
+  }
+}
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   document: dom.window.document,
+  createImageBitmap: file => new Promise(resolve => bitmapRequests.push(() => resolve({ width: 64, height: 64, photo: file.photo }))),
   window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
@@ -74,9 +85,10 @@ const collect = (match) => {
   return out
 }
 const button = text => collect(n => n.type === 'button' && flatten(n).join('') === text)[0]
-const render = (roster) => {
+const render = (roster, actions = {}) => {
   slots.length = 0
-  props = { roster: { bots: [], rooms: [], prefs: {}, ...roster }, actions: {}, onBack() {}, onCreated() {} }
+  bitmapRequests = []
+  props = { roster: { bots: [], rooms: [], prefs: {}, ...roster }, actions, onBack() {}, onCreated() {} }
   rerender()
 }
 
@@ -109,4 +121,38 @@ test('on Local agent, Create waits for a CLI', () => {
   assert.equal(button('Create').props.disabled, true)
   button('DS Bot model').props.onClick()
   assert.equal(button('Create').props.disabled, false)
+})
+
+const pickPhoto = (photo) => {
+  const input = collect(node => node.type === 'input' && node.props.type === 'file')[0]
+  input.props.onChange({ target: { files: [{ type: 'image/png', size: 1, photo }] } })
+}
+
+test('Create waits for the latest photo and saves it even if an earlier decode finishes afterward', async () => {
+  const saved = []
+  render({ models: MODELS }, { createBot: async payload => { saved.push(payload) } })
+  pickPhoto('QQ==')
+  pickPhoto('Qg==')
+  assert.equal(button('Create').props.disabled, true)
+  button('Create').props.onClick()
+  assert.equal(saved.length, 0)
+  bitmapRequests[1]()
+  await new Promise(resolve => setImmediate(resolve))
+  bitmapRequests[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(button('Create').props.disabled, false)
+  button('Create').props.onClick()
+  assert.equal(saved[0].avatar.image, 'data:image/webp;base64,Qg==')
+})
+
+test('removing a photo while it decodes keeps it out of the created Bot', async () => {
+  const saved = []
+  render({ models: MODELS }, { createBot: async payload => { saved.push(payload) } })
+  pickPhoto('QQ==')
+  button('Remove photo').props.onClick()
+  bitmapRequests[0]()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(button('Create').props.disabled, false)
+  button('Create').props.onClick()
+  assert.equal(saved[0].avatar.image, undefined)
 })

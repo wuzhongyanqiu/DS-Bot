@@ -93,6 +93,21 @@ const baseTeam = () => ({
   },
 })
 
+test('invalid section leaves sidebar flags unchanged, including after another save', async (t) => {
+  const { call, stop, home } = start(baseTeam())
+  t.after(stop)
+  const patch = await call('set-flags', { id: 'writer', sectionId: 'missing', pinned: true, hidden: true })
+  assert.equal(patch.ok, false)
+  assert.equal(patch.error.message, 'Unknown section')
+  const writer = (await call('state', {})).value.bots.find(bot => bot.id === 'writer')
+  assert.notEqual(writer.pinned, true)
+  assert.notEqual(writer.hidden, true)
+  assert.equal((await call('section-save', { name: 'A new section' })).ok, true)
+  const stored = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).bots.writer
+  assert.notEqual(stored.pinned, true)
+  assert.notEqual(stored.hidden, true)
+})
+
 test('sections can be created, renamed, colored, collapsed, reordered, and ungrouped without deleting Bots', async (t) => {
   const { call, stop } = start(baseTeam())
   t.after(stop)
