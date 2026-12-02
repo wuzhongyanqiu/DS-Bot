@@ -243,7 +243,7 @@ export class AcpEngine {
   }
 }
 
-const serversFor = (mcp, caps = { mcpHttp: true }) => {
+export const serversFor = (mcp, caps = { mcpHttp: true }) => {
   if (mcp === undefined) return []
   if (caps.mcpHttp === true) {
     return [{ type: 'http', name: MCP_SERVER, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }]
@@ -253,18 +253,28 @@ const serversFor = (mcp, caps = { mcpHttp: true }) => {
     command: process.execPath,
     args: [STDIO_MCP_BRIDGE],
     env: [
+      { name: 'ELECTRON_RUN_AS_NODE', value: '1' },
       { name: 'DSBOT_MCP_URL', value: mcp.url },
       { name: 'DSBOT_MCP_TOKEN', value: mcp.token },
     ],
   }]
 }
+const OWN_RUN_TITLE = new RegExp(`^Run mcp_${MCP_SERVER}_[\\w.-]+$`)
 // ACP has no field for the MCP server of a call, so each agent says it its own way:
 // Cursor in the call's input, Devin in the permission rule the request names,
-// and stdio-MCP agents (such as Antigravity) in the tool title/prefix.
-const ownToolCall = call => call?.rawInput?.providerIdentifier === MCP_SERVER
-  || String(call?._meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${MCP_SERVER}__`)
-  || String(call?.title ?? '').startsWith(`${MCP_SERVER}:`)
-  || String(call?.title ?? '').startsWith(`mcp__${MCP_SERVER}__`)
+// and stdio-MCP agents (such as Antigravity) in the tool name, title, or call_mcp_tool ServerName.
+export const ownToolCall = (call) => {
+  if (call?.rawInput?.providerIdentifier === MCP_SERVER) return true
+  if (call?.name === 'call_mcp_tool' && (call?.rawInput?.ServerName ?? call?.args?.ServerName) === MCP_SERVER) return true
+  if (String(call?._meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${MCP_SERVER}__`)) return true
+  const name = String(call?.name ?? '')
+  if (name.startsWith(`mcp_${MCP_SERVER}_`) || name.startsWith(`mcp__${MCP_SERVER}__`)) return true
+  const title = String(call?.title ?? '').trim()
+  return title.startsWith(`${MCP_SERVER}:`)
+    || title.startsWith(`mcp__${MCP_SERVER}__`)
+    || title.startsWith(`mcp_${MCP_SERVER}_`)
+    || OWN_RUN_TITLE.test(title)
+}
 const configOptionsOf = (options, category) => options.find(option => (option.category ?? option.id) === category)
 const textOf = content => (Array.isArray(content) ? content : [content]).filter(block => block?.type === 'text').map(block => block.text).join('')
 const planText = entries => (entries ?? []).map(entry => `- ${entry.content ?? entry.title ?? ''}`).join('\n')

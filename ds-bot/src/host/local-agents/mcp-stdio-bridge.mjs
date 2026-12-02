@@ -45,7 +45,23 @@ async function forward(rawLine) {
     return
   }
 
+  const isNotification = !Array.isArray(parsed) && parsed?.id === undefined
+  if (isNotification) {
+    await response.body?.cancel?.().catch(() => {})
+    return
+  }
+
   if (response.status === 202 || response.status === 204) return
+
+  if (!response.ok) {
+    const bodyText = (await response.text().catch(() => '')).trim()
+    emit(JSON.stringify({
+      jsonrpc: '2.0',
+      id: parsed.id,
+      error: { code: -32000, message: bodyText || `HTTP ${response.status}` },
+    }))
+    return
+  }
 
   const contentType = response.headers.get('content-type') ?? ''
   if (contentType.includes('text/event-stream') && response.body) {
