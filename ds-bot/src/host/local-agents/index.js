@@ -16,6 +16,7 @@ import { ENGINES, customRoute, isLocalAgentRoute, validateCustom } from './engin
 import { cleanEnv, findExecutable, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
 
 const SIGN_IN = {
+  'agy-cli': 'agy',
   'devin-cli': 'devin auth login',
   'claude-code': 'claude',
   'codex-cli': 'codex login',

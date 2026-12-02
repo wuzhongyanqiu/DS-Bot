@@ -1,6 +1,7 @@
 // The Agent Client Protocol engine: one child process per route, ACP over
 // stdio. A process multiplexes sessions: each DS Bot Session maps to one ACP
 // session, created or resumed with our loopback MCP server attached.
+import { fileURLToPath } from 'node:url'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, spawnAgent } from './discover.js'
 import { acpMode } from './engines.js'
@@ -8,6 +9,7 @@ import { acpMode } from './engines.js'
 const CLIENT = { name: 'ds-bot', version: '1' }
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
 const MCP_SERVER = 'dsbot'
+const STDIO_MCP_BRIDGE = fileURLToPath(new URL('./mcp-stdio-bridge.mjs', import.meta.url))
 
 // Events a driver reports, normalized for the adapter:
 // {type:'text'|'thought',text} | {type:'activity',text} (one compact line of the
@@ -140,8 +142,7 @@ export class AcpEngine {
   async open(dshSessionId, { cwd, mcp, resumeId, preset, model }) {
     const peer = await this.ensure()
     const session = this.sessionFor(dshSessionId)
-    const mcpServers = serversFor(mcp)
-    if (mcp !== undefined && this.caps.mcpHttp === false) throw Object.assign(new Error(`${this.engine.name} cannot use HTTP MCP servers; the team tools cannot reach it`), { code: 'NOT_SUPPORTED' })
+    const mcpServers = serversFor(mcp, this.caps)
     const params = { cwd, mcpServers }
     let reply
     if (resumeId !== undefined) {
@@ -178,9 +179,16 @@ export class AcpEngine {
       const configId = configOptionsOf(session.configOptions ?? [], category)?.id ?? category
       await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000 })
     } catch (error) {
-      // An agent from before config options takes its mode through session/set_mode.
-      if (category !== 'mode') throw error
-      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000 }).catch(() => {})
+      // An agent from before config options takes its mode/model through dedicated methods.
+      if (category === 'mode') {
+        await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000 }).catch(() => {})
+        return
+      }
+      if (category === 'model') {
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000 })
+        return
+      }
+      throw error
     }
   }
 
@@ -221,21 +229,42 @@ export class AcpEngine {
     return this.listed
   }
 
-  // Models the agent advertises on a probe session (configOptions 'model').
+  // Models the agent advertises on a probe session (configOptions 'model' or models.availableModels).
   async listModels({ cwd, mcp }) {
     const peer = await this.ensure()
-    const probe = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp) }, { timeout: 60_000 })
+    const probe = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp, this.caps) }, { timeout: 60_000 })
     this.remember(probe)
     const option = configOptionsOf(probe?.configOptions ?? [], 'model')
-    return (option?.options ?? []).map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
+    if (option?.options?.length) {
+      return option.options.map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
+    }
+    const available = probe?.models?.availableModels ?? []
+    return available.map(entry => ({ id: String(entry.modelId ?? entry.id ?? entry.name), name: String(entry.name ?? entry.modelId ?? entry.id) }))
   }
 }
 
-const serversFor = mcp => (mcp === undefined ? [] : [{ type: 'http', name: MCP_SERVER, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }])
+const serversFor = (mcp, caps = { mcpHttp: true }) => {
+  if (mcp === undefined) return []
+  if (caps.mcpHttp === true) {
+    return [{ type: 'http', name: MCP_SERVER, url: mcp.url, headers: [{ name: 'Authorization', value: `Bearer ${mcp.token}` }] }]
+  }
+  return [{
+    name: MCP_SERVER,
+    command: process.execPath,
+    args: [STDIO_MCP_BRIDGE],
+    env: [
+      { name: 'DSBOT_MCP_URL', value: mcp.url },
+      { name: 'DSBOT_MCP_TOKEN', value: mcp.token },
+    ],
+  }]
+}
 // ACP has no field for the MCP server of a call, so each agent says it its own way:
-// Cursor in the call's input, Devin in the permission rule the request names.
+// Cursor in the call's input, Devin in the permission rule the request names,
+// and stdio-MCP agents (such as Antigravity) in the tool title/prefix.
 const ownToolCall = call => call?.rawInput?.providerIdentifier === MCP_SERVER
   || String(call?._meta?.['cognition.ai/permissionRule'] ?? '').startsWith(`mcp__${MCP_SERVER}__`)
+  || String(call?.title ?? '').startsWith(`${MCP_SERVER}:`)
+  || String(call?.title ?? '').startsWith(`mcp__${MCP_SERVER}__`)
 const configOptionsOf = (options, category) => options.find(option => (option.category ?? option.id) === category)
 const textOf = content => (Array.isArray(content) ? content : [content]).filter(block => block?.type === 'text').map(block => block.text).join('')
 const planText = entries => (entries ?? []).map(entry => `- ${entry.content ?? entry.title ?? ''}`).join('\n')

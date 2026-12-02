@@ -12,6 +12,7 @@ const cliOf = route => (typeof route === 'string' && route.startsWith(PREFIX) ? 
 
 // CLI name -> [glyph, ink name].
 export const AGENT_BADGES = {
+  'agy-cli': ['AG', 'blue'],
   'devin-cli': ['DV', 'violet'],
   'claude-code': ['CC', 'tangerine'],
   'codex-cli': ['CX', 'green'],

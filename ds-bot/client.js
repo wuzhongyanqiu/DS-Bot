@@ -16993,6 +16993,7 @@ var PREFIX = "local-";
 var CUSTOM_PREFIX = `${PREFIX}acp-`;
 var cliOf = (route) => typeof route === "string" && route.startsWith(PREFIX) ? route.slice(PREFIX.length) : void 0;
 var AGENT_BADGES = {
+  "agy-cli": ["AG", "blue"],
   "devin-cli": ["DV", "violet"],
   "claude-code": ["CC", "tangerine"],
   "codex-cli": ["CX", "green"],
