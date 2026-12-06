@@ -62,10 +62,10 @@ const TEAM = () => ({
   revision: 0,
 })
 
-async function start({ platform = 'telegram', adapter, seed } = {}) {
+async function start({ platform = 'telegram', adapter, seed, services } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-im-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed ?? TEAM()))
-  const ctx = fakeContext()
+  const ctx = fakeContext({ services })
   const prompts = []
   const agents = new Map()
   const agentOf = id => {
@@ -109,13 +109,42 @@ async function start({ platform = 'telegram', adapter, seed } = {}) {
   return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, fireApprovals, stop, flush, platform }
 }
 
-const FIELDS = { telegram: { token: 'tok-1234' }, dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' } }
+const FIELDS = { telegram: { token: 'tok-1234' }, dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' },
+  wecom: { botId: 'fixture-bot', secret: 'fixture-secret' } }
 const add = (s, fields = FIELDS[s.platform]) => s.rt.imEndpoint('im-add', { platform: s.platform, botId: 'a', fields })
 const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
   chat: { key: `dm-${senderId}`, kind: 'direct', title: senderId }, sender: { id: senderId, name: `User ${senderId}` }, text, ...extra,
 })
 const gm = (s, senderId, text, { mentioned = true, chat = { key: 'g1', kind: 'group', title: 'Group One' }, ...extra } = {}) => s.fake.handlers.onMessage({
   chat, sender: { id: senderId, name: `User ${senderId}` }, text, mentioned, ...extra,
+})
+
+test('WeCom ASR uses only the selected prepared host-local provider', async (t) => {
+  let location = 'host-local'
+  let phase = 'ready'
+  const calls = []
+  const speechToText = {
+    snapshot: () => ({ selection: { providerId: 'local' },
+      providers: [{ id: 'local', location, preparation: { phase } }] }),
+    resolve: request => { calls.push(request); return request },
+    transcribe: async (spec, signal) => {
+      assert.ok(signal instanceof AbortSignal)
+      assert.equal(spec.providerId, 'local')
+      return { text: 'local transcript' }
+    },
+  }
+  const s = await start({ platform: 'wecom', services: { speechToText } })
+  t.after(s.stop)
+  await add(s)
+  const audio = Buffer.from('fixture voice')
+  assert.equal(await s.fake.env.transcribeVoice(audio), 'local transcript')
+  assert.deepEqual(calls, [{ audio, providerId: 'local' }])
+  location = 'remote'
+  assert.equal(await s.fake.env.transcribeVoice(audio), undefined)
+  location = 'host-local'
+  phase = 'unprepared'
+  assert.equal(await s.fake.env.transcribeVoice(audio), undefined)
+  assert.equal(calls.length, 1)
 })
 
 test('two concurrent syncs start exactly one adapter', async (t) => {

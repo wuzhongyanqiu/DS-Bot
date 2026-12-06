@@ -3,7 +3,7 @@
 // aibot_msg_callback carries inbound messages answered through
 // aibot_respond_msg with the callback's req_id, later messages use
 // aibot_send_msg. Template-card buttons come back as aibot_event_callback.
-// Encrypted images download with their per-link AES-256 key. Markdown.
+// Encrypted media downloads with its per-link AES-256 key. Markdown.
 // Wire details ported from @wecom/aibot-node-sdk (MIT, see NOTICE).
 // The gateway takes a WebSocket on its root path only (/wss answers 403) and
 // matches Connection / Upgrade case-sensitively, so the socket comes from `ws`:
@@ -14,6 +14,7 @@ import { chunkMarkdown } from '../format.js'
 
 const WSS = 'wss://openws.work.weixin.qq.com'
 const TEXT_LIMIT = 4000
+const MEDIA_LIMIT = 20 * 1024 * 1024
 
 const socketUrl = env => String(env.config?.gateway ?? env.config?.api ?? WSS).replace(/\/+$/, '')
 // Keep the cause on screen: a refused handshake reports its HTTP status here.
@@ -98,22 +99,18 @@ export default {
 
     const onCallback = async (headers, body) => {
       const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? '')
-      lastReqId.set(key, String(headers?.req_id ?? ''))
       const direct = body.chattype === 'single'
-      // Groups only count when the bot was @-ed: the text keeps the mention.
-      const text = String(body.text?.content ?? '').trim()
-      const images = []
-      if (body.msgtype === 'image' && body.image?.url !== undefined) {
-        const bytes = await downloadImage(body.image, env).catch(() => undefined)
-        if (bytes !== undefined) images.push({ mediaType: 'image/jpeg', data: Buffer.from(bytes).toString('base64') })
-      }
+      // Official group callbacks are mention-triggered and can omit the flag.
+      const mentioned = body.chattype === 'group' && body.mention_robot !== false
+      if (!direct && !mentioned) return
+      lastReqId.set(key, String(headers?.req_id ?? ''))
+      const { text, images, files } = await inboundContent(body, env)
       // Reply frames go out with the callback's req_id; a failed reply is
       // logged but the message itself still lands in the core.
       await handlers.onMessage({
         chat: { key, kind: direct ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? ''), name: String(body.from?.name ?? body.from?.userid ?? '') },
-        text, images, files: [],
-        mentioned: body.chattype !== 'single' && body.mention_robot === true,
+        text, images, files, mentioned,
         messageId: String(body.msgid ?? ''),
       })
     }
@@ -163,7 +160,7 @@ export default {
           return
         }
         if (packet.cmd === 'aibot_msg_callback') {
-          void onCallback(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
+          void onCallback(packet.headers, packet.body ?? {}).catch(() => env.log?.warn?.('ds-bot im: wecom message could not be dispatched'))
         } else if (packet.cmd === 'aibot_event_callback') {
           void onEvent(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
         }
@@ -227,14 +224,104 @@ export default {
   },
 }
 
-// Images download from their CDN URL and decrypt with the per-link AES-256
-// key (base64).
-async function downloadImage(image, env) {
-  const response = await env.fetch(String(image.url))
+async function inboundContent(body, env) {
+  const images = []
+  const files = []
+  const texts = []
+  const append = async (item, target) => {
+    if (item?.msgtype === 'text') {
+      const text = String(item.text?.content ?? '').trim()
+      if (text !== '') target.push(text)
+    } else if (item?.msgtype === 'image') {
+      const bytes = await downloadImage(item.image, env).catch(() => undefined)
+      if (bytes !== undefined) images.push({ mediaType: 'image/jpeg', data: bytes.toString('base64') })
+    } else if (item?.msgtype === 'voice') {
+      target.push(await readVoice(item.voice, env, files))
+    }
+  }
+  const appendMessage = async (message, target) => {
+    if (message?.msgtype === 'mixed' && Array.isArray(message.mixed?.msg_item)) {
+      for (const item of message.mixed.msg_item) await append(item, target)
+    } else if (message?.msgtype !== 'mixed') {
+      await append(message, target)
+    }
+  }
+
+  await appendMessage(body, texts)
+  // Earlier callbacks can carry a top-level text part alongside another type.
+  if (body.msgtype !== 'text' && body.text !== undefined) {
+    const text = String(body.text?.content ?? '').trim()
+    if (text !== '' && !texts.includes(text)) texts.unshift(text)
+  }
+  if (body.quote !== undefined) {
+    const quoted = []
+    const imageCount = images.length
+    await appendMessage(body.quote, quoted)
+    if (quoted.length > 0 || images.length > imageCount) {
+      texts.push(['[Quoted WeCom message]', ...quoted].join('\n'))
+    }
+  }
+  return { text: texts.join('\n'), images, files }
+}
+
+async function readVoice(voice, env, files) {
+  const keys = Object.keys(voice ?? {}).filter(key => /^[a-z][a-z0-9_]{0,31}$/i.test(key))
+  env.log?.debug?.('ds-bot im: wecom inbound msgtype=%s voice fields=%s', 'voice', keys.join(','))
+  for (const candidate of [voice?.content, voice?.text, voice?.recognition]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim()
+  }
+  const bytes = await downloadMedia(voice, env).catch(() => undefined)
+  if (bytes === undefined) {
+    return typeof voice?.media_id === 'string' && voice.media_id !== '' && !voice.url
+      ? '[WeCom voice: the callback supplied a media ID without a download link or transcript. Please resend as text or an audio file.]'
+      : '[WeCom voice: no transcript or playable audio was received. Please resend as text or an audio file.]'
+  }
+  const extension = audioExtension(bytes)
+  if (extension === 'wav') {
+    const transcript = await Promise.resolve().then(() => env.transcribeVoice?.(bytes)).catch(() => undefined)
+    if (typeof transcript === 'string' && transcript.trim() !== '') return transcript.trim()
+  }
+  files.push({ name: `wecom-voice.${extension}`, data: bytes })
+  return '[WeCom voice: a transcript is unavailable. The audio is attached.]'
+}
+
+function audioExtension(bytes) {
+  if (bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE') return 'wav'
+  if (bytes.toString('ascii', 0, 4) === 'OggS') return 'ogg'
+  if (bytes.toString('ascii', 0, 5) === '#!AMR') return 'amr'
+  if (bytes.toString('ascii', 0, 4) === 'fLaC') return 'flac'
+  if (bytes.toString('ascii', 0, 3) === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)) return 'mp3'
+  if (bytes.toString('ascii', 4, 8) === 'ftyp') return 'm4a'
+  if (bytes.toString('ascii', 0, 10).includes('#!SILK_V3')) return 'silk'
+  return 'bin'
+}
+
+function downloadImage(image, env) {
+  return downloadMedia(image, env)
+}
+
+async function downloadMedia(media, env) {
+  if (typeof media?.url !== 'string' || typeof media.aeskey !== 'string') return undefined
+  const url = new URL(media.url)
+  const key = Buffer.from(media.aeskey, 'base64')
+  if (url.protocol !== 'https:' || url.username || url.password || key.length !== 32) return undefined
+  const response = await env.fetch(url.href, { signal: AbortSignal.timeout(12_000) })
   if (!response.ok) return undefined
-  const encrypted = Buffer.from(await response.arrayBuffer())
-  const key = Buffer.from(String(image.aeskey ?? ''), 'base64')
-  if (key.length !== 32) return undefined
+  if (Number(response.headers?.get('content-length')) > MEDIA_LIMIT) return undefined
+  const chunks = []
+  let length = 0
+  for await (const chunk of response.body ?? [new Uint8Array(await response.arrayBuffer())]) {
+    length += chunk.byteLength
+    if (length > MEDIA_LIMIT) return undefined
+    chunks.push(chunk)
+  }
+  if (length === 0 || length % 16 !== 0) return undefined
   const decipher = createDecipheriv('aes-256-cbc', key, key.subarray(0, 16))
-  return Buffer.concat([decipher.update(encrypted), decipher.final()])
+  // WeCom media can have PKCS#7 padding up to 32 bytes.
+  decipher.setAutoPadding(false)
+  const padded = Buffer.concat([decipher.update(Buffer.concat(chunks, length)), decipher.final()])
+  const pad = padded.at(-1)
+  if (pad < 1 || pad > 32 || pad >= padded.length) return undefined
+  const end = padded.length - pad
+  return padded.subarray(end).every(byte => byte === pad) ? padded.subarray(0, end) : undefined
 }

@@ -289,7 +289,19 @@ export function install(rt) {
     WebSocket: globalThis.WebSocket,
     config: rt.config.im?.[conn.platform],
     runtime: runtime ?? await runtimeEnv(conn.id),
-    log: { warn: (template, ...args) => rt.warn(template, ...args) },
+    log: {
+      warn: (template, ...args) => rt.warn(template, ...args),
+      debug: (template, ...args) => ctx.logger?.debug?.(template, ...args),
+    },
+    transcribeVoice: conn.platform === 'wecom' ? async (audio) => {
+      const speech = ctx.reflect?.get('speechToText')
+      const snapshot = speech?.snapshot?.()
+      const provider = snapshot?.providers.find(entry => entry.id === snapshot.selection.providerId)
+      // Voice received from IM may only go to an already prepared on-device recognizer.
+      if (provider?.location !== 'host-local' || !['ready', 'standby', 'waking'].includes(provider.preparation.phase)) return undefined
+      const spec = speech.resolve({ audio, providerId: provider.id })
+      return (await speech.transcribe(spec, AbortSignal.timeout(12_000))).text
+    } : undefined,
     uploadFile: async (sessionId, file) => {
       const uploads = ctx.get?.('fileUploads')
       if (typeof uploads?.uploadStream !== 'function') throw new Error('no upload service')
