@@ -60,6 +60,20 @@ export function install(rt) {
   const staged = new Map()
   const ok = value => ({ ok: true, value })
   const fail = (message, code = 'bot/error') => ({ ok: false, error: { code, message, details: {} } })
+  // A caller without the browser's session cookie is not this team's UI — the platform
+  // connector reaches this route that way. Isolation-space Bots stay out of that roster.
+  const hideIsolationBots = result => {
+    const value = result?.ok === true ? result.value : undefined
+    if (value === null || typeof value !== 'object' || !Array.isArray(value.bots)) return result
+    const bots = value.bots.filter(bot => bot?.isolation !== true)
+    if (bots.length !== value.bots.length) {
+      value.bots = bots
+      const ids = new Set(bots.map(bot => bot.id))
+      if (Array.isArray(value.mainBotIds)) value.mainBotIds = value.mainBotIds.filter(id => ids.has(id))
+      if (value.mainBotId !== null && !ids.has(value.mainBotId)) value.mainBotId = value.mainBotIds?.[0] ?? null
+    }
+    return result
+  }
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
   const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
@@ -908,6 +922,10 @@ export function install(rt) {
       let body
       try { body = await request.json() } catch { body = {} }
       const result = await handle(String(body?.endpoint ?? ''), body?.payload, request.signal)
+      // The platform connector calls this route without a session cookie; its roster must not
+      // carry isolation-space Bots (they stay reachable from the browser UI, which has one).
+      const cookie = request.headers?.get?.('cookie')
+      if (!cookie && body?.endpoint === 'state') hideIsolationBots(result)
       return new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } })
     },
   }), 'ds-bot: api route')
