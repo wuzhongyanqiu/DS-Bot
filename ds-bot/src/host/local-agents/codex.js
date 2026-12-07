@@ -68,7 +68,8 @@ export class CodexEngine {
         if (thread === undefined) break
         if (item.type === 'agentMessage' || item.type === 'agent_message') thread.push({ type: 'text', text: item.text ?? '' })
         else if (item.type === 'reasoning') thread.push({ type: 'thought', text: (item.content ?? []).join('') || item.text || '' })
-        else if (method === 'item/started' && item.type !== undefined) thread.push({ type: 'activity', text: `▸ ${activityOf(item)}` })
+        else if (method === 'item/started' && item.type !== undefined) thread.push({ type: 'activity', text: `▸ ${activityOf(item)}`, own: item.type === 'mcpToolCall' && item.server === 'dsbot' })
+        else if (method === 'item/completed' && item.type !== undefined) thread.push({ type: 'heartbeat' })
         break
       }
       case 'turn/completed': {

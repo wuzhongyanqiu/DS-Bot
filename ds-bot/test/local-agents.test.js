@@ -858,3 +858,55 @@ test('an open-ended request outlives the default deadline', async () => {
   peer.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { stopReason: 'end_turn' } }))
   assert.deepEqual(await open, { stopReason: 'end_turn' }, 'a 0 timeout never expires')
 })
+
+test('local-agent group sessions touch and mark work on native CLI tool activity', async () => {
+  const touched = []
+  const worked = []
+  const adapter = new LocalAgentAdapter({
+    rt: {
+      warn: () => {},
+      groupOwners: new Map([['gb', { roomId: 'r1', botId: 'b' }]]),
+      touchRoomTurn: sessionId => touched.push(sessionId),
+      workRoomTurn: (sessionId, tool) => worked.push([sessionId, tool]),
+    },
+    customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }],
+    findExecutable: path => path,
+    spawnEngine: () => ({}),
+    record: () => undefined,
+    saveRecord: () => {},
+    presetFor: () => 'workspace-write',
+    cwdFor: async () => '/tmp',
+    probeCwd: () => '/tmp',
+    toolsFor: () => [],
+  })
+  const live = {
+    sessionId: 'gb', dead: false, state: 'running', engineSession: { acpSessionId: 'a1' },
+    queue: [], events: [], waiters: [], armIdle: () => {},
+  }
+  live.events.push(
+    { type: 'thought', text: 'planning' },
+    { type: 'activity', text: '▸ mcp_dsbot_read_group_chat', own: true },
+    { type: 'activity', text: '▸ Run `npm test`', own: false },
+    { type: 'heartbeat' },
+    { type: 'text', text: 'done' },
+    { type: 'done', reason: 'end_turn' },
+  )
+  live.next = () => Promise.resolve(live.events.shift())
+  const chunks = await collect(adapter.drain(live, {}))
+  assert.equal(chunks.text, 'done')
+  assert.equal(touched.length, 5)
+  assert.deepEqual(worked, [['gb', 'local_tool']])
+})
+
+test('draining done after an idle close does not crash on queued prompts', async () => {
+  const adapter = makeAdapter()
+  const live = {
+    sessionId: 's1', spec: { kind: 'acp' }, dead: true, state: 'running',
+    engineSession: undefined, engine: { prompt: () => { throw new Error('must not prompt closed session') } },
+    queue: ['queued user message'], events: [{ type: 'done', reason: 'stop' }], waiters: [], armIdle: () => {},
+  }
+  live.next = () => Promise.resolve(live.events.shift())
+  const chunks = await collect(adapter.drain(live, {}))
+  assert.deepEqual(chunks.finish, { kind: 'stop' })
+  assert.deepEqual(live.queue, ['queued user message'])
+})

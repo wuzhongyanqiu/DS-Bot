@@ -92,8 +92,10 @@ export class AcpEngine {
         const known = id === undefined ? undefined : session.toolCalls.get(id)
         const call = mergeCall(known, update)
         if (id !== undefined) session.toolCalls.set(id, call)
-        if (known === undefined) session.push({ type: 'activity', text: `▸ ${describeCall(call)}` })
-        else if (update.status === 'failed' && known.status !== 'failed') session.push({ type: 'activity', text: `▸ ${describeCall(call)} — failed` })
+        const own = ownToolCall(call)
+        if (known === undefined) session.push({ type: 'activity', text: `▸ ${describeCall(call)}`, own })
+        else if (update.status === 'failed' && known.status !== 'failed') session.push({ type: 'activity', text: `▸ ${describeCall(call)} — failed`, own })
+        else session.push({ type: 'heartbeat' })
         break
       }
       case 'plan': session.push({ type: 'thought', text: planText(update.entries) }); break

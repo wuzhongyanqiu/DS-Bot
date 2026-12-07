@@ -184,10 +184,15 @@ export class LocalAgentAdapter extends LlmAdapter {
       cwd: record?.cwd,
       model: options.model,
     }
-    live.push = (event) => {
+    live.armIdle = () => {
       clearTimeout(live.idle)
-      live.idle = setTimeout(() => void this.closeLive(live, { idle: true }), IDLE_CLOSE_MS)
+      live.idle = setTimeout(() => {
+        if (live.state === 'idle') void this.closeLive(live, { idle: true })
+      }, IDLE_CLOSE_MS)
       live.idle.unref?.()
+    }
+    live.push = (event) => {
+      live.armIdle()
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)
@@ -507,6 +512,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       switch (event.type) {
         case 'text': {
+          if (this.deps.rt?.groupOwners?.has(live.sessionId)) this.deps.rt.touchRoomTurn?.(live.sessionId)
           if (textIndex === -1) {
             if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
             yield { type: 'block-start', index: index++, blockType: 'text' }
@@ -518,6 +524,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         case 'thought':
         case 'activity': {
+          if (this.deps.rt?.groupOwners?.has(live.sessionId)) {
+            this.deps.rt.touchRoomTurn?.(live.sessionId)
+            if (event.type === 'activity' && event.own !== true) this.deps.rt.workRoomTurn?.(live.sessionId, 'local_tool')
+          }
           // An activity line stands on its own line of the reasoning, which is
           // how the chat tells it from the thought around it.
           const text = event.type === 'activity' ? `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${event.text}\n` : event.text
@@ -528,6 +538,10 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           thinkBuf += text
           yield { type: 'reasoning-delta', index: thinkIndex, text }
+          break
+        }
+        case 'heartbeat': {
+          if (this.deps.rt?.groupOwners?.has(live.sessionId)) this.deps.rt.touchRoomTurn?.(live.sessionId)
           break
         }
         case 'usage': yield { type: 'usage', usage: event.usage }; break
@@ -557,12 +571,15 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield* closeBlocks()
           if (event.usage !== undefined) yield { type: 'usage', usage: event.usage }
           live.state = 'idle'
+          live.armIdle?.()
           // Input queued while this turn ran goes out as the next prompt
           // inside the same drain (ACP takes one prompt at a time).
-          const next = live.queue.shift()
-          if (next !== undefined) {
-            this.sendInput(live, next, options.signal, options.reasoningEffort)
-            break
+          if (!live.dead && live.engineSession !== undefined) {
+            const next = live.queue.shift()
+            if (next !== undefined) {
+              this.sendInput(live, next, options.signal, options.reasoningEffort)
+              break
+            }
           }
           yield { type: 'finish', reason: { kind: 'stop' } }
           return

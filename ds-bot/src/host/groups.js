@@ -570,6 +570,8 @@ export function install(rt) {
         batch.done.push(...prev.done)
         batch.doneIds.push(...(prev.doneIds ?? []))
         batch.results.push(...prev.results)
+        if (prev.failed?.length) (batch.failed ??= []).push(...prev.failed)
+        if (prev.report !== undefined && batch.report === undefined) batch.report = prev.report
         batch.worked ||= prev.worked
         batch.answered ||= prev.answered
         delete batches()[prev.key]
@@ -655,12 +657,14 @@ export function install(rt) {
       const last = members.find(bot => bot.id === doneIds.at(-1)) ?? members.find(bot => doneIds.includes(bot.id))
         ?? members.find(bot => bot.name === batch.done.at(-1)) ?? members.find(bot => bot.id !== batch.by)
       if (!room.members.includes(batch.by) || batch.done.length === 0 || last === undefined || !batch.worked || batch.answered) {
+        if (batch.report !== undefined) void deliverBatchReport(room, batch)
         delete batches()[batch.key]
         changed = true
         continue
       }
       await postToRoom(room, last, '', { late: true, done: true, askedBy: batch.by, batch: batch.key, batchEnd: true })
         .catch((error) => {
+          if (batch.report !== undefined) void deliverBatchReport(room, batch)
           delete batches()[batch.key]
           rt.warn('ds-bot: a batch in %s left by a restart did not wake its caller: %s', room.name, error)
         })
@@ -676,9 +680,14 @@ export function install(rt) {
   }
 
   // The member is gone, stopped or failed for good: it leaves every batch it was in.
-  const dropMemberFromBatch = (room, botId) => {
+  const dropMemberFromBatch = (room, botId, { stopped = false } = {}) => {
     const owed = batchesOf(room.id, botId)
-    for (const batch of owed) leaveBatch(room, batch, botId)
+    for (const batch of owed) {
+      leaveBatch(room, batch, botId)
+      if (batch.pending.length === 0 && batch.report !== undefined) {
+        void deliverBatchReport(room, batch, { stopped })
+      }
+    }
     return owed
   }
 
@@ -831,6 +840,7 @@ export function install(rt) {
       }
     }
     round.nudge?.()
+    return batchKey
   }
 
   // Whether a waiting call can start now: its member answers nothing else in this
@@ -1379,7 +1389,12 @@ export function install(rt) {
       say(room, { who: name, botId: post.botId, kind, text: '' })
     }
     if (posts.some(post => post.resumed || post.stopped || post.done)) await rt.save()
-    for (const post of posts) if (post.batchEnd) closeBatch(post.batch)
+    for (const post of posts) {
+      if (!post.batchEnd) continue
+      const closing = batches()[post.batch]
+      if (closing?.report !== undefined) (round.lateReports ??= []).push(closing)
+      closeBatch(post.batch)
+    }
     releaseParked(room, round)
     rt.roomProgress.set(key, round)
     holder.settle(round)
@@ -1411,17 +1426,25 @@ export function install(rt) {
       await rt.save()
       const rows = groupRows(room.id, round.from, round.to)
       for (const post of open) {
-        if (post.reportBack && rt.botOf(post.botId)) void reportRound(room, post, { rows, passed: round.passed, failed: round.failed })
+        if (post.reportBack && rt.botOf(post.botId)) {
+          finishPostReport(room, post, { rows, passed: round.passed, failed: round.failed }, post === opener ? openingBatchKey : undefined, round.from)
+        }
       }
       // A post this round took in while it ran gets the replies of the members it called.
-      for (const { post, ids, from } of round.reports ?? []) {
+      for (const { post, ids, from, batchKey } of round.reports ?? []) {
         if (!rt.botOf(post.botId)) continue
         const names = ids.map(id => rt.botOf(id)?.name).filter(Boolean)
-        void reportRound(room, post, {
+        finishPostReport(room, post, {
           rows: groupRows(room.id, from, round.to).filter(row => ids.includes(row.botId)),
           passed: round.passed.filter(name => names.includes(name)),
           failed: round.failed.filter(name => names.includes(name)),
-        })
+        }, batchKey, from)
+      }
+      if ((round.lateReports?.length ?? 0) > 0) {
+        const extraRows = roundMessageRows(room.id, round.from, round.to)
+        for (const closing of round.lateReports) {
+          void deliverBatchReport(room, closing, { extraRows })
+        }
       }
     } finally {
       // What came in while it ran or while it finished opens the next round, in the same
@@ -1611,12 +1634,12 @@ export function install(rt) {
     const rest = speakers.filter(peer => !named.includes(peer))
     const wake = extra.batch === undefined ? undefined : wakeOf(extra.batch)
     const note = extra.done ? `${sender.name} finished the work you asked for` : undefined
-    callIn(round, by, note ?? `${sender.name} mentioned you`, sender.id, { ordered })
+    const batchKey = callIn(round, by, note ?? `${sender.name} mentioned you`, sender.id, { ordered })
     callIn(round, rest, wake === undefined ? note : finishedNote(wake.names), undefined, { ordered })
     if (wake !== undefined) giveResults(round, extra.askedBy, wake)
     if (rt.isAdminOf(room, sender.id)) for (const peer of speakers) rt.goalTaskWorking?.(room.id, peer.id)
     if (extra.reportBack) {
-      (round.reports ??= []).push({ post: { botId: sender.id, name: sender.name, reportBack: true, ...(extra.sub ? { sub: extra.sub } : {}), ...(extra.fromRoomId ? { fromRoomId: extra.fromRoomId } : {}) }, ids: speakers.map(peer => peer.id), from: room.seq + 1 })
+      (round.reports ??= []).push({ post: { botId: sender.id, name: sender.name, reportBack: true, ...(extra.sub ? { sub: extra.sub } : {}), ...(extra.fromRoomId ? { fromRoomId: extra.fromRoomId } : {}) }, ids: speakers.map(peer => peer.id), from: room.seq + 1, ...(batchKey ? { batchKey } : {}) })
     }
     return true
   }
@@ -1640,7 +1663,11 @@ export function install(rt) {
         if (extra.batch !== undefined && line !== '') recordResult(extra.batch, sender.name, room.seq)
       }
       callPost(room, running, sender, text, extra)
-      if (extra.batchEnd) closeBatch(extra.batch)
+      if (extra.batchEnd) {
+        const closing = batches()[extra.batch]
+        if (closing?.report !== undefined) (running.lateReports ??= []).push(closing)
+        closeBatch(extra.batch)
+      }
       await rt.save()
       return
     }
@@ -1697,7 +1724,10 @@ export function install(rt) {
     const inBatch = batch === undefined ? {} : { batch: batch.key, ...(waitingPeers ? {} : { batchEnd: true }) }
     const post = (body, extra) => postToRoom(room, member, body, { late: true, ...extra, ...inBatch })
       .catch((error) => {
-        if (batch !== undefined) closeBatch(batch.key)
+        if (batch !== undefined) {
+          if (batch.pending.length === 0 && batch.report !== undefined) void deliverBatchReport(room, batch)
+          closeBatch(batch.key)
+        }
         rt.warn('ds-bot: late group reply from %s failed: %s', member.name, error)
       })
     if (waitingPeers && named.length === 0) {
@@ -1706,7 +1736,13 @@ export function install(rt) {
     }
     const done = isPass(text) && (shown || batchDoneBefore) && askedBy !== undefined
     if (isPass(text) && !done) {
-      if (batch !== undefined) closeBatch(batch.key)
+      if (batch !== undefined) {
+        if (batch.pending.length === 0 && batch.report !== undefined) {
+          ;(batch.passed ??= []).push(member.name)
+          void deliverBatchReport(room, batch)
+        }
+        closeBatch(batch.key)
+      }
       return
     }
     await post(done ? '' : text, { ...(done ? { done: true } : {}), ...(askedBy ? { askedBy } : {}) })
@@ -1793,7 +1829,7 @@ export function install(rt) {
     const turnRunning = sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined
     const subRunning = sessionId !== undefined && rt.hasSubagents?.(sessionId) === true
     if (room === undefined || member === undefined || sessionId === undefined || (!turnRunning && !subRunning)) return false
-    dropMemberFromBatch(room, botId)
+    dropMemberFromBatch(room, botId, { stopped: true })
     await rt.stopSubagents?.(sessionId)
     if (turnRunning) {
       const agent = await rt.resolveAgent(sessionId)
@@ -1847,9 +1883,16 @@ export function install(rt) {
     if (room === undefined || member === undefined || !room.members.includes(member.id)) return
     // The failed turn answers one call; without that call, every batch of the member ends.
     const owed = info.askedBy !== undefined ? [batchOf(room.id, member.id, info.askedBy)].filter(Boolean) : batchesOf(room.id, member.id)
-    for (const batch of owed) leaveBatch(room, batch, member.id, { keep: true })
+    for (const batch of owed) {
+      ;(batch.failed ??= []).push({ name: member.name, code: failure.code, ...(failure.status ? { status: failure.status } : {}), message: failure.message })
+      leaveBatch(room, batch, member.id, { keep: true })
+    }
     const woken = owed.find(batch => batch.pending.length === 0 && batch.done.length > 0 && !batch.answered)
-    for (const batch of owed) if (batch !== woken) closeBatch(batch.key)
+    for (const batch of owed) {
+      if (batch === woken) continue
+      if (batch.pending.length === 0 && batch.report !== undefined) void deliverBatchReport(room, batch)
+      closeBatch(batch.key)
+    }
     const wakeCaller = woken?.by
     const { code, status, message } = failure
     rt.goalTaskReset?.(room.id, member.id, 'Could not finish: its model call failed')
@@ -1859,7 +1902,10 @@ export function install(rt) {
       ...(wakeCaller ? { askedBy: wakeCaller, batch: woken.key, batchEnd: true } : { quiet: true }),
       failed: { code, ...(status ? { status } : {}), message },
     }).catch((error) => {
-      if (woken !== undefined) closeBatch(woken.key)
+      if (woken !== undefined) {
+        if (woken.pending.length === 0 && woken.report !== undefined) void deliverBatchReport(room, woken)
+        closeBatch(woken.key)
+      }
       rt.warn('ds-bot: late group failure from %s failed: %s', member.name, error)
     })
   }
@@ -1878,15 +1924,97 @@ export function install(rt) {
   }
   rt.greetRoom = greetRoom
 
+  const batchReportPost = (post, from) => ({
+    botId: post.botId,
+    name: post.name,
+    ...(post.fromRoomId ? { fromRoomId: post.fromRoomId } : {}),
+    ...(post.sub ? { sub: post.sub } : {}),
+    ...(from !== undefined ? { from } : {}),
+  })
+
+  const roundMessageRows = (roomId, from, to) => rt.ledger.range(bookOf(roomId), from, to)
+    .filter(record => record.session !== true && record.kind === undefined)
+    .map((record) => {
+      const row = rowOf(record)
+      return row === undefined ? undefined : { ...row, seq: record.seq }
+    }).filter(Boolean)
+
+  // Defers a report_back post while its called batch is still working in the background,
+  // so the caller is not woken early with an empty "still working" message and gets the
+  // completed results automatically once the batch settles.
+  function finishPostReport(room, post, slice, batchKey, from) {
+    const batch = batchKey === undefined ? undefined : batches()[batchKey]
+    const working = slice.rows.filter(row => row.kind === 'working').map(row => row.name)
+    const waiting = slice.rows.filter(row => row.kind === 'approval').map(row => row.name)
+    const missed = slice.rows.filter(row => row.kind === 'missed').map(row => row.name)
+    const failedRows = slice.rows.filter(row => row.kind === 'failed')
+    if (batch !== undefined && batch.pending.length > 0 && working.length > 0 && waiting.length === 0) {
+      batch.report = batchReportPost(post, from)
+      if (failedRows.length > 0) {
+        ;(batch.failed ??= []).push(...failedRows.map(row => ({ name: row.name, code: row.code, ...(row.status ? { status: row.status } : {}), text: row.text })))
+      }
+      saveSoon()
+      return
+    }
+    if (batch !== undefined && batch.pending.length > 0 && (waiting.length > 0 || missed.length > 0)) {
+      batch.report = batchReportPost({ ...post, sub: undefined }, from)
+      saveSoon()
+    }
+    void reportRound(room, post, slice)
+  }
+
+  async function deliverBatchReport(room, batch, { extraRows = [], stopped = false } = {}) {
+    const report = batch?.report
+    if (report === undefined) return
+    delete batch.report
+    saveSoon()
+    if (!rt.botOf(report.botId)) return
+    const recorded = [...new Map((batch.results ?? []).map(result => [result.seq, result])).values()].sort((a, b) => a.seq - b.seq)
+    const recordedSeqs = new Set(recorded.map(result => result.seq))
+    const inLog = new Map((room.log ?? []).map(line => [line.seq, line]))
+    const rows = []
+    for (const { name, seq } of recorded) {
+      const line = inLog.get(seq) ?? await rt.groupLine(room.id, seq).catch(() => undefined)
+      if (line !== undefined && line.kind === undefined && line.text !== undefined) {
+        rows.push({ botId: line.botId, name: rt.botOf(line.botId)?.name ?? name, text: line.text })
+      }
+    }
+    for (const row of extraRows) {
+      if (row.seq !== undefined && recordedSeqs.has(row.seq)) continue
+      if (row.kind === undefined) rows.push(row)
+    }
+    // Step lines posted while working (followed by [PASS] -> done:true) are not in batch.results.
+    if (rows.length === 0 && (batch.doneIds?.length ?? 0) > 0 && report.from !== undefined) {
+      const doneIds = new Set(batch.doneIds)
+      for (const line of room.log ?? []) {
+        if (line.seq >= report.from && line.kind === undefined && line.text !== undefined && doneIds.has(line.botId)) {
+          rows.push({ botId: line.botId, name: rt.botOf(line.botId)?.name ?? line.who, text: line.text })
+        }
+      }
+    }
+    const failedMap = new Map()
+    for (const item of batch.failed ?? []) {
+      if (item?.name) failedMap.set(item.name, item)
+    }
+    const failedRows = [...failedMap.values()].map(item => ({ kind: 'failed', name: item.name, code: item.code, ...(item.status ? { status: item.status } : {}), text: item.text ?? item.message }))
+    const allRows = [...rows, ...failedRows]
+    const failedNames = failedRows.map(row => row.name)
+    const passed = allRows.length === 0 && !stopped ? (batch.passed ?? []) : []
+    await reportRound(room, report, { rows: allRows, passed, failed: failedNames, stopped: stopped && allRows.length === 0 })
+  }
+
   async function reportRound(room, post, round) {
     const lines = round.rows.filter(row => row.kind === undefined).map(row => `${row.name}: ${row.text}`)
     const waiting = round.rows.filter(row => row.kind === 'approval').map(row => row.name)
     const working = round.rows.filter(row => row.kind === 'working').map(row => row.name)
+    const missed = round.rows.filter(row => row.kind === 'missed').map(row => row.name)
+    const passed = round.passed.filter(name => !missed.includes(name))
     const text = [
-      lines.length > 0 ? `Replies to your post (oldest first):\n${lines.join('\n')}` : 'Nobody replied to your post.',
-      working.length > 0 ? `Still working on it: ${working.join(', ')}. Each posts its result in the group when done, not to you; read_group_chat shows it.` : '',
+      lines.length > 0 ? `Replies to your post (oldest first):\n${lines.join('\n')}` : round.stopped ? 'The work in the group was stopped before a reply was posted.' : 'Nobody replied to your post.',
+      working.length > 0 ? `Still working on it: ${working.join(', ')}. Each posts its result in the group when done; do not wait or set a timer to poll.` : '',
+      missed.length > 0 ? `Did not answer within the initial window: ${missed.join(', ')}. If they are still working, their reply will be posted in the group and sent back to you when done; do not wait or set a timer to poll.` : '',
       waiting.length > 0 ? `Waiting for the user's approval: ${waiting.join(', ')}. What they say afterwards is posted in the group, not sent to you; read_group_chat shows it.` : '',
-      round.passed.length > 0 ? `Stayed silent: ${round.passed.join(', ')}.` : '',
+      passed.length > 0 ? `Stayed silent: ${passed.join(', ')}.` : '',
       round.failed.length > 0 ? `Could not answer because their model call failed: ${round.rows.filter(row => row.kind === 'failed').map(row => `${row.name} (${failureLine({ code: row.code, status: row.status, message: row.text })})`).join(', ')}.` : '',
     ].filter(Boolean).join('\n\n')
     // Replies the poster waited for go on with the work it posted for.
