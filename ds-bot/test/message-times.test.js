@@ -30,7 +30,7 @@ runInNewContext(bundle.outputFiles[0].text, {
         useContext: ctx => ctx.value, Fragment: 'fragment',
       },
       'react-dom': { createPortal: node => node },
-      '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText: () => null, projectUserText: text => text },
+      '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText: () => null, useMarkdownDelegate: () => ({}), projectUserText: text => text },
     }
     if (!(name in platform)) throw new Error('no platform module ' + name)
     return platform[name]

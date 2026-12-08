@@ -63,6 +63,8 @@ runInNewContext(outputFiles[0].text, {
     if (name === 'react-dom') return { createPortal: node => node }
     if (name === '@deepseek-ai/dsh-client-ui-primitives') {
       return {
+        useMarkdownDelegate: () => ({}),
+        MarkdownDelegateProvider: ({ children, openFile }) => ({ type: 'file-delegate', props: { children, openFile } }),
         MarkdownText: ({ text }) => { markdownTexts.push(text); return text },
         writeClipboard: text => { copiedTexts.push(text); return Promise.resolve(true) },
       }
@@ -223,8 +225,8 @@ test('a group post drawn from its trigger shows the time it came in', () => {
   effects = []
 })
 
-const props = (root, { sessionId = chief.id, roster = team(), actions = {}, turn = 1, held = {} } = {}) => ({
-  node: { key: 'node', data: { root }, location: { turn: { turn } } }, sessionId,
+const props = (root, { sessionId = chief.id, roster = team(), actions = {}, turn = 1, held = {}, openFile } = {}) => ({
+  node: { key: 'node', data: { root }, location: { turn: { turn } } }, sessionId, openFile,
   useRoster: select => select(roster), useUi: select => select({ reactions: {}, visits: {} }), actions,
   useHeldCards: select => select(held),
 })
@@ -812,6 +814,14 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   timers.clear()
   assert.deepEqual(asked, ['room'])
   assert.deepEqual(JSON.parse(JSON.stringify(sets)), [{ replies: replies.slice(0, 1), speaking: ['chief'] }])
+})
+
+test('group relay replies pass the chat opener through to their Markdown', () => {
+  const openFile = () => {}
+  const replies = [{ botId: 'writer', text: '[报告](/Users/u/项目 报告.txt#L10-L20)' }]
+  const row = show(program([call('group_relay', 'local-link:ptc:1', { content: { replies } })]), { sessionId: 'room', openFile })
+  assert.equal(find(row, node => node.type === 'file-delegate').props.openFile, openFile)
+  assert.match(text(row), /\[报告\]\(<\/Users\/u\/项目%20报告\.txt#L10-L20>\)/)
 })
 
 // #105: the secret and question cards of a PTC program showed nowhere.

@@ -17064,6 +17064,42 @@ function AgentBadge({ engine, size = 15 }) {
   );
 }
 
+// src/client/file-links.js
+var FENCE = /^(?: {0,3})(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?(?:^ {0,3}\1[`~]*[ \t]*\r?$|(?![\s\S]))/gm;
+var INLINE = /\\[^\r\n]|(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(?<!!)(\[(?:\\.|\[[^[\]\r\n]*\]|[^[\]\\\r\n])+\])\([ \t]*((?:\\[()]|\([^()\r\n]*\)|[^()\\\r\n])*)\)/g;
+var FILE_URL = /^file:\/\/(?:localhost)?(?=\/)/i;
+var ABSOLUTE = /^(?:\/|[a-z]:\/)/i;
+var TITLE = /[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*')$/;
+function normalizeLink(link, _code, label, destination) {
+  if (destination === void 0) return link;
+  const value = destination.trimEnd().replace(TITLE, "");
+  const angled = value.startsWith("<") && value.endsWith(">");
+  const path2 = angled ? value.slice(1, -1) : value;
+  const fileUrl = /^file:/i.test(path2);
+  if (!fileUrl && !ABSOLUTE.test(path2)) return link;
+  const localPath = path2.replace(FILE_URL, "").replace(/\\([()])/g, "$1");
+  const address = fileUrl ? localPath.replace(/^\/(?=[a-z]:\/)/i, "") : localPath;
+  const filename = address.split("#", 1)[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(filename);
+  } catch {
+    return `${label}()`;
+  }
+  if (!ABSOLUTE.test(address) || /^\/{2}/.test(decoded) || /[\\\x00-\x1f\x7f]/.test(decoded) || filename.includes("?")) return `${label}()`;
+  if (!fileUrl && (angled || !/ /.test(path2))) return link;
+  return `${label}(<${address.replace(/[ <>]/g, encodeURIComponent)}>)`;
+}
+function normalizeLocalFileLinks(text) {
+  let cursor = 0;
+  let result = "";
+  for (const fence of text.matchAll(FENCE)) {
+    result += text.slice(cursor, fence.index).replace(INLINE, normalizeLink) + fence[0];
+    cursor = fence.index + fence[0].length;
+  }
+  return result + text.slice(cursor).replace(INLINE, normalizeLink);
+}
+
 // src/client/overlay-hooks.js
 var import_react5 = require("react");
 var escapeLayers = [];
@@ -19624,14 +19660,14 @@ function useWidth(box, initial) {
   }, []);
   return width;
 }
-var INLINE = ["fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "fill-opacity", "font-size", "font-family", "font-weight"];
+var INLINE2 = ["fill", "stroke", "stroke-width", "stroke-dasharray", "opacity", "fill-opacity", "font-size", "font-family", "font-weight"];
 function saveImage(svg2, name) {
   const clone = svg2.cloneNode(true);
   const live = [svg2, ...svg2.querySelectorAll("*")];
   const copy2 = [clone, ...clone.querySelectorAll("*")];
   live.forEach((node, index) => {
     const style = getComputedStyle(node);
-    copy2[index].setAttribute("style", INLINE.map((prop) => `${prop}:${style.getPropertyValue(prop)}`).join(";"));
+    copy2[index].setAttribute("style", INLINE2.map((prop) => `${prop}:${style.getPropertyValue(prop)}`).join(";"));
   });
   const width = Number(svg2.getAttribute("width"));
   const height = Number(svg2.getAttribute("height"));
@@ -25366,7 +25402,7 @@ var FOLD_HUGE = { chars: 2e4, lines: Infinity };
 var ALWAYS = { chars: -1, lines: 0 };
 var PREVIEW_LINES = 10;
 var PREVIEW_CHARS = 600;
-var FENCE = /^ {0,3}(`{3,}|~{3,})/;
+var FENCE2 = /^ {0,3}(`{3,}|~{3,})/;
 var CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
 var closes = (line, open) => {
   const marker = CLOSE.exec(line)?.[1];
@@ -25387,7 +25423,7 @@ function openedFence(lines) {
   let open = null;
   let openLine = -1;
   for (let i = 0; i < lines.length; i += 1) {
-    const marker = FENCE.exec(lines[i])?.[1];
+    const marker = FENCE2.exec(lines[i])?.[1];
     if (marker === void 0) continue;
     if (open === null) {
       open = marker;
@@ -26015,7 +26051,7 @@ var USER_MESSAGE_CSS = `
 var import_react32 = require("react");
 var import_react_dom3 = require("react-dom");
 var mdLabels3 = () => ({ code: { copyLabel: t("Copy"), copiedLabel: t("Copied") }, footnotes: t("Footnotes") });
-function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, fold = FOLD_AT, whole, time }) {
+function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId, msgKey, useUi, lead, mentions, openFile, fold = FOLD_AT, whole, time }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
     if (target === null) return;
@@ -26024,7 +26060,8 @@ function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId,
     actions.openSession(target);
   };
   const reactions = useUi ? useUi((state) => msgKey ? state.reactions?.[msgKey] ?? null : null) : null;
-  return (0, import_react32.createElement)(
+  const delegate = (0, import_dsh_client_ui_primitives.useMarkdownDelegate)();
+  const stack = (0, import_react32.createElement)(
     "div",
     { className: "bt-astack", "data-lead": lead ? "" : void 0, onClickCapture: onClick },
     texts2.map((text, index) => {
@@ -26048,6 +26085,7 @@ function Bubbles({ texts: texts2, roster, selfId, actions, streaming, sessionId,
     }),
     Number.isFinite(time) ? (0, import_react32.createElement)("div", { className: "bt-utime", title: clockLabel(time) }, messageClock(time)) : null
   );
+  return openFile === void 0 || openFile === delegate.openFile ? stack : (0, import_react32.createElement)(import_dsh_client_ui_primitives.MarkdownDelegateProvider, { ...delegate, openFile }, stack);
 }
 function FoldCodeCopy({ code, actions }) {
   const [copied, setCopied] = (0, import_react32.useState)(false);
@@ -26078,7 +26116,7 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
 function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole, live });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
-  const body = shown === "" ? null : (0, import_react32.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(shown, roster.bots, selfId), streaming: live, labels: mdLabels3(), variant: "compact", fileMentions: mentions });
+  const body = shown === "" ? null : (0, import_react32.createElement)(import_dsh_client_ui_primitives.MarkdownText, { text: linkMentions(normalizeLocalFileLinks(shown), roster.bots, selfId), streaming: live, labels: mdLabels3(), variant: "compact", fileMentions: mentions });
   const row = (0, import_react32.useRef)(null);
   const [toolsOpen, setToolsOpen] = (0, import_react32.useState)(false);
   useDismiss(toolsOpen, () => setToolsOpen(false), [row]);
@@ -26318,7 +26356,7 @@ function AssistantCell({ node, groupPart, sessionId, openFile, fileMentions, use
       // time makes one Elapsed show settled + running.
       ...thinking !== void 0 ? { at: typeof thinking.time === "number" ? thinking.time - (ms ?? 0) : void 0 } : { ms }
     }) : null,
-    texts2.length ? (0, import_react32.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0 }) : null
+    texts2.length ? (0, import_react32.createElement)(Bubbles, { texts: texts2, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ""}`, useUi, mentions, openFile, fold: FOLD_HUGE, time: speaker === void 0 ? data.time : void 0 }) : null
   );
 }
 var activityParts = (line) => line.split("`").map((part, index) => index % 2 === 1 ? (0, import_react32.createElement)("code", { key: index }, part) : part);
@@ -26391,7 +26429,7 @@ function scheduleGroupChains(flow) {
     if (flow.isConnected !== false) syncGroupChains(flow);
   });
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], room: room2, roster, actions, msgKey, useUi, whole, time, duration }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], room: room2, roster, actions, msgKey, useUi, openFile, whole, time, duration }) {
   const ref = (0, import_react32.useRef)(null);
   (0, import_react32.useLayoutEffect)(() => {
     const el = ref.current;
@@ -26420,7 +26458,7 @@ function GroupMessage({ bot, text, texts: texts2 = [text], room: room2, roster, 
       Number.isFinite(time) ? (0, import_react32.createElement)("span", { className: "bt-group-time", title: clockLabel(time) }, messageClock(time)) : null,
       took ? (0, import_react32.createElement)("span", { className: "bt-group-took", title: t("Ran for {duration}", { duration: took }) }, took) : null
     ),
-    (0, import_react32.createElement)(Bubbles, { texts: texts2, roster, selfId: bot.id, actions, sessionId: room2?.id, msgKey, useUi, lead: flat ? null : lead, whole })
+    (0, import_react32.createElement)(Bubbles, { texts: texts2, roster, selfId: bot.id, actions, sessionId: room2?.id, msgKey, useUi, openFile, lead: flat ? null : lead, whole })
   );
 }
 function GroupEvent({ prefix, room: room2, name, roster, actions }) {
@@ -26511,7 +26549,7 @@ function EarlierUser({ row, actions }) {
     row.via ? (0, import_react32.createElement)("div", { className: "bt-utime" }, (0, import_react32.createElement)(ViaTag, { via: row.via }), Number.isFinite(row.time) ? messageClock(row.time) : null) : null
   );
 }
-function EarlierParts({ sessionId, roster, actions }) {
+function EarlierParts({ sessionId, roster, actions, openFile }) {
   const [view, setView] = (0, import_react32.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
   const top = (0, import_react32.useRef)(null);
   const busy = (0, import_react32.useRef)(false);
@@ -26584,11 +26622,11 @@ function EarlierParts({ sessionId, roster, actions }) {
       { ref: top, className: "bt-earlier-top" },
       view.loading ? (0, import_react32.createElement)(Shimmer, null, t("Loading earlier messages…")) : view.failed ? (0, import_react32.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Couldn’t load earlier messages · Retry")) : view.cursor ? (0, import_react32.createElement)("button", { type: "button", className: "bt-soft", onClick: () => load(view.cursor) }, t("Load earlier")) : null
     ),
-    (0, import_react32.createElement)(ChatRows, { items, sessionId, roster, actions, onBtwDelete: removeBtw }),
+    (0, import_react32.createElement)(ChatRows, { items, sessionId, roster, actions, openFile, onBtwDelete: removeBtw }),
     (0, import_react32.createElement)(PartLine, { time: view.startedAt })
   );
 }
-function ChatRows({ items, sessionId, roster, actions, useUi, clock: clock4 = false, onBtwDelete }) {
+function ChatRows({ items, sessionId, roster, actions, useUi, openFile, clock: clock4 = false, onBtwDelete }) {
   const selfId = roster.byId[sessionId]?.id;
   const rows2 = [];
   for (const item of items) {
@@ -26601,7 +26639,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi, clock: clock4 = fa
   let before;
   return rows2.flatMap((row, index) => {
     const key = rows2.length - index;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDelete });
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete });
     if (row.kind === "divider") {
       before = void 0;
       return [shown];
@@ -26611,7 +26649,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi, clock: clock4 = fa
     return pause ? [(0, import_react32.createElement)("div", { key: `${key}:clock`, className: "bt-time-sep", role: "separator" }, clockLabel(row.time)), shown] : [shown];
   });
 }
-function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDelete }) {
+function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete }) {
   switch (row.kind) {
     case "divider":
       return (0, import_react32.createElement)(PartLine, { key, time: row.time });
@@ -26626,7 +26664,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
     case "view":
       return (0, import_react32.createElement)(WidgetCell, { key, sessionId, callId: row.callId, args: { text: (name) => name === "title" ? row.title : void 0, value: (name) => name === "view" ? row.view : void 0 }, done: true, isError: false, roster, actions });
     case "bot": {
-      const bubbles = (0, import_react32.createElement)(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, fold: FOLD_HUGE });
+      const bubbles = (0, import_react32.createElement)(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : void 0, msgKey: useUi ? `${sessionId}:${row.time}` : void 0, useUi, openFile, fold: FOLD_HUGE });
       const speaker = layoutOf(roster.prefs) === "flat" ? roster.byId[selfId] : void 0;
       return speaker ? (0, import_react32.createElement)(import_react32.Fragment, { key }, (0, import_react32.createElement)(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles;
     }
@@ -26642,6 +26680,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
         room: roster.roomsById[sessionId],
         roster,
         actions,
+        openFile,
         msgKey: `${sessionId}:post:${row.seq ?? row.time}`,
         time: row.time,
         duration: row.duration,
@@ -26665,7 +26704,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, onBtwDel
       return null;
   }
 }
-function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, actions }) {
+function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, useUi, actions, openFile }) {
   const roster = useRoster((value) => value);
   const data = node.data;
   const source = data.source !== null && typeof data.source === "object" ? data.source : {};
@@ -26695,7 +26734,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
   return unreadOpening ? (0, import_react32.createElement)(import_react32.Fragment, null, (0, import_react32.createElement)("div", { className: "bt-open-new" }, (0, import_react32.createElement)(NewDivider), (0, import_react32.createElement)("div", { className: "bt-time-sep", role: "separator" }, unreadOpening)), body) : body ?? (0, import_react32.createElement)(CellEmpty);
   function triggerBody() {
     if (source.kind === "bot") {
-      if (source.handoff === true) return (0, import_react32.createElement)(EarlierParts, { sessionId, roster, actions });
+      if (source.handoff === true) return (0, import_react32.createElement)(EarlierParts, { sessionId, roster, actions, openFile });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal") return null;
       if (source.role === "secret" || deferred) return null;
       if (source.role === "update") return (0, import_react32.createElement)("div", { className: "bt-event" }, t("Profile updated"));
@@ -26714,6 +26753,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
           actions,
           msgKey: `${sessionId}:post:${data.seq ?? node.key}`,
           useUi,
+          openFile,
           time: data.time,
           whole: file ? { length: source.length, load: () => actions.fileText(file) } : void 0
         });
@@ -26977,7 +27017,7 @@ function RelayEvent({ reply, bot, sessionId, actions }) {
   return null;
 }
 var settledRows = /* @__PURE__ */ new Map();
-function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi, useWork }) {
+function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi, useWork, openFile }) {
   const [live, setLive] = (0, import_react32.useState)({ replies: [], speaking: [] });
   (0, import_react32.useEffect)(() => {
     if (done) return void 0;
@@ -27078,7 +27118,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useUi
           goalEventText(reply)
         );
       }
-      return (0, import_react32.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, room: room2, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : void 0, useUi, time, duration });
+      return (0, import_react32.createElement)(GroupMessage, { key: `${reply.botId}-${index}`, bot, texts: texts2, room: room2, roster, actions, msgKey: callId ? `${sessionId}:${callId}:${index}` : void 0, useUi, openFile, time, duration });
     }),
     pending.map((id, at) => {
       const bot = roster.byId[id];
@@ -27118,7 +27158,7 @@ function useShownCards(actions, sessionId, callIds) {
     return () => actions.noteCards(sessionId, ids, -1);
   }, [sessionId, key]);
 }
-function renderCall(call2, { sessionId, roster, actions, useUi, useWork, findBot, heldCards, hooks }) {
+function renderCall(call2, { sessionId, roster, actions, useUi, useWork, openFile, findBot, heldCards, hooks }) {
   const tool = toolName(call2);
   const done = call2.kind === "tool-result";
   const { text: arg, value: argValue } = toolArgs(call2);
@@ -27144,7 +27184,7 @@ function renderCall(call2, { sessionId, roster, actions, useUi, useWork, findBot
       return done && target ? (0, import_react32.createElement)(EventLine, { prefix: t("Updated"), bots: [target], onOpen: (bot) => actions.openSession(bot.id) }) : (0, import_react32.createElement)(CellEmpty);
     }
     case "group_relay":
-      return (0, import_react32.createElement)(GroupReplies, { sessionId, callId: call2.callId, done, content: call2.content, roster, actions, useUi, useWork });
+      return (0, import_react32.createElement)(GroupReplies, { sessionId, callId: call2.callId, done, content: call2.content, roster, actions, useUi, useWork, openFile });
     case "create_group":
     case "update_group":
     case "delete_group":
@@ -27248,7 +27288,7 @@ function GeneratedImage({ sessionId, attachment, caption, actions }) {
     (0, import_react32.createElement)("img", { src: url, alt: caption || t("Drawn picture"), loading: "lazy" })
   );
 }
-function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions }) {
+function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions, openFile }) {
   const roster = useRoster((value) => value);
   const heldCards = useHeldCards?.((state) => state[sessionId]);
   const root = node.data.root;
@@ -27263,7 +27303,7 @@ function ToolCell({ node, sessionId, useRoster, useUi, useWork, useHeldCards, us
   useLiveNote(actions, sessionId, `tool:${root.callId ?? node.key}`, note);
   useShownCards(actions, sessionId, drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId));
   if (drawn.length === 0) return (0, import_react32.createElement)(CellEmpty);
-  const env = { sessionId, roster, actions, useUi, useWork, findBot, heldCards, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
+  const env = { sessionId, roster, actions, useUi, useWork, openFile, findBot, heldCards, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
   return (0, import_react32.createElement)(import_react32.Fragment, null, drawn.map((call2, index) => (0, import_react32.createElement)(import_react32.Fragment, { key: call2.callId ?? index }, renderCall(call2, env))));
 }
 

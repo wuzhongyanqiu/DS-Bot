@@ -20,7 +20,7 @@ runInNewContext(bundle.outputFiles[0].text, {
         useLayoutEffect() {}, useEffect() {}, useMemo: make => make(),
       },
       'react-dom': {},
-      '@deepseek-ai/dsh-client-ui-primitives': {},
+      '@deepseek-ai/dsh-client-ui-primitives': { useMarkdownDelegate: () => ({}) },
     }
     if (!(name in platform)) throw new Error(`no platform module ${name}`)
     return platform[name]

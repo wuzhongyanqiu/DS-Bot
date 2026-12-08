@@ -22,7 +22,7 @@ runInNewContext(bundle.outputFiles[0].text, {
         useLayoutEffect: () => {}, useMemo: make => make(), Fragment: 'fragment',
       },
       'react-dom': { createPortal: node => node },
-      '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText },
+      '@deepseek-ai/dsh-client-ui-primitives': { MarkdownText, useMarkdownDelegate: () => ({}), MarkdownDelegateProvider: ({ children }) => children },
     }
     if (!(name in platform)) throw new Error(`no platform module ${name}`)
     return platform[name]
@@ -76,6 +76,17 @@ test('a reply that closes its turn links the files the turn changed or delivered
   assert.equal(asked[0].turn, finished)
   assert.equal(asked[0].seq, 10)
   assert.equal(asked[0].openFile, props.openFile)
+})
+
+test('a direct reply uses the scoped opener for Markdown local links as well as turn mentions', () => {
+  const { props, links } = cellProps()
+  props.node.data.blocks[0].text = '[报告](file:///Users/u/项目%20报告.txt#L10-L20)'
+  const tree = expand(AssistantCell(props), ['Bubbles', 'Bubble'])
+  const [delegate] = find(tree, node => node.type?.name === 'MarkdownDelegateProvider')
+  const [markdown] = find(tree, node => node.type === MarkdownText)
+  assert.equal(delegate.props.openFile, props.openFile)
+  assert.equal(markdown.props.text, '[报告](</Users/u/项目%20报告.txt#L10-L20>)')
+  assert.equal(markdown.props.fileMentions, links)
 })
 
 test('a reply that does not close its turn, or one still running, links nothing', () => {
