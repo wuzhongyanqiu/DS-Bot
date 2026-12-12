@@ -1312,6 +1312,27 @@ async function reviewed(call) {
   throw new Error('the memory review did not finish')
 }
 
+test('background memory review quietly waits for a model and keeps unread user lines', async (t) => {
+  const replies = []
+  const { ctx, call, tool, read, requests, warnings, stop } = start({ replies, config: { memoryReviewDelayMs: 0 } })
+  t.after(stop)
+  await tool('remember', { text: 'An existing note' }, 'b2')
+  rt.desiredModel = async () => 'local-agy-cli/default'
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await reviewed(call)
+  }
+  assert.equal(requests.length, 0)
+  assert.equal(warnings.some(message => message.includes('No model is available')), false)
+  rt.state.prefs.defaultBotModel = 'deepseek/v4'
+  replies.push(JSON.stringify({ changes: [{ op: 'add', text: 'A newly retained note' }] }))
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  await reviewed(call)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].messages[0].content[0].text, /Please remember this/)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /A newly retained note/)
+})
+
 test('when a turn ends, the memory review keeps what the user said, through the same rules', async (t) => {
   const history = {
     b2: [

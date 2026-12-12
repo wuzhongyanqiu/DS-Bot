@@ -110,6 +110,25 @@ const start = async ({ services = {}, def = shellDef() } = {}) => {
 const userMessage = text => ({ id: `m-${text}`, content: [{ type: 'text', text }], source: { kind: 'user' }, role: 'user' })
 const execOf = (agent, callId = 'c1') => ({ agent, callId, name: 'pwsh', signal: AbortSignal.timeout(30_000) })
 
+test('the Main Bot private inbox moves queued user messages ahead of scheduled and group callbacks', async (t) => {
+  const { rt, agent, emit, stop } = await start()
+  t.after(stop)
+  const sessionId = 'dm-a'
+  assert.equal(rt.isMain(rt.chatOwners.get(sessionId)), true)
+  const schedule = { ...userMessage('timer'), source: { kind: 'schedule' } }
+  const report = { ...userMessage('report'), source: { kind: 'ds-bot', role: 'report' } }
+  const first = userMessage('first')
+  const second = userMessage('second')
+  const pending = agent.inbox.nextTurn
+  pending.push(schedule, first, report, second)
+  agent.inbox.splice = (target, start, count, items) => {
+    assert.equal(target, 'next-turn')
+    return pending.splice(start, count, ...items)
+  }
+  await emit(sessionId, 'agent/inbox/spliced', { target: 'next-turn', inserted: [second] })
+  assert.deepEqual(pending, [first, second, schedule, report])
+})
+
 test('shell shadow: no steer returns the native value as is', async () => {
   const { stop, rt, agent, shadowOf } = await start({ services: { jobs: jobsService(() => { throw new Error('no job') }) } })
   rt.shadowShells(agent)

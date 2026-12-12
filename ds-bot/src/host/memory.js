@@ -38,6 +38,7 @@ import { EMPTY_MAIN, GONE, DENIED, HEADING, MAIN, MEMORY_LIMITS, NO_MATCH, ROUTE
 import { pickRecalled, rankEntries } from './memory-search.js'
 import { GROUP_HEADING, GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, RECALL_HEADING, RECALL_NOTE, SUMMARY_SYSTEM, UPDATE_HEADING, UPDATE_NOTE, askRequest, askSystem, groupNote, groupSummaryRequest, memoryRules, summaryRequest, teamRule } from './memory-copy.js'
 import { installReview } from './memory-review.js'
+import { NO_MEMORY_MODEL } from './constants.js'
 import { installTidy } from './memory-tidy.js'
 import { output } from './tools.js'
 
@@ -1241,8 +1242,8 @@ export function install(rt) {
     // its memory reads the team's default model when one is set.
     const team = rt.isLocalAgentRef?.(state.prefs.defaultBotModel) === true ? undefined : state.prefs.defaultBotModel
     const ref = rt.isLocalAgentRef?.(desired) === true ? (team ?? null) : desired ?? await rt.defaultModel()
-    const route = ref === null ? undefined : splitRef(ref)
-    if (route === undefined) throw new Error('No model is available. Add one in Settings > Models.')
+    const route = ref === null || rt.isLocalAgentRef?.(ref) ? undefined : splitRef(ref)
+    if (route === undefined) throw Object.assign(new Error('No model is available. Add one in Settings > Models.'), { code: NO_MEMORY_MODEL })
     return route
   }
   // The panel's model calls belong to the Bot or group whose memory they serve;
@@ -1305,7 +1306,8 @@ export function install(rt) {
     try {
       return await oneShot(own, system, text, tag)
     } catch (error) {
-      const fallback = splitRef(await rt.defaultModel())
+      const ref = await rt.defaultModel()
+      const fallback = rt.isLocalAgentRef?.(ref) ? undefined : splitRef(ref)
       if (fallback === undefined || (fallback.provider === own.provider && fallback.model === own.model)) throw error
       try {
         return await oneShot(fallback, system, text, tag)

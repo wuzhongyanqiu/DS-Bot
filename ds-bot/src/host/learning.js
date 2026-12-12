@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { NO_MEMORY_MODEL } from './constants.js'
 import { replaceFile } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
 import { validateCapabilityName } from './capabilities.js'
@@ -571,7 +572,7 @@ export function install(rt) {
           if (remaining.length === 0) delete store.pending[botId]
           else store.pending[botId] = remaining
         } catch (error) {
-          rt.warn('ds-bot: the learning review of %s failed: %s', bot.name, error?.message ?? error)
+          if (error?.code !== NO_MEMORY_MODEL) rt.warn('ds-bot: the learning review of %s failed: %s', bot.name, error?.message ?? error)
           continue
         }
       }
@@ -624,7 +625,7 @@ export function install(rt) {
               if (queue.records.length === 0) delete store.agentsPending[folder]
             }
           } catch (error) {
-            rt.warn('ds-bot: the AGENTS.md review of %s failed: %s', folder, error?.message ?? error)
+            if (error?.code !== NO_MEMORY_MODEL) rt.warn('ds-bot: the AGENTS.md review of %s failed: %s', folder, error?.message ?? error)
           }
         }
       }

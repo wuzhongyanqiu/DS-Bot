@@ -61,6 +61,21 @@ export function install(rt) {
   }
   const scheduleCut = (id) => { queueMicrotask(() => maybeCut(id)) }
 
+  // Keep user and background input FIFO within each group. Splice the inbox
+  // once so the new order is recorded with the same message identities.
+  function prioritizeMainInbox(id) {
+    const inbox = liveAgent(id)?.inbox
+    if (!privateOf(id) || !rt.isMain(rt.chatOwners.get(id)) || typeof inbox?.splice !== 'function' || rt.readOnly?.() !== undefined) return
+    const pending = inbox.nextTurn
+    const firstBackground = pending.findIndex(message => message.source?.kind !== 'user')
+    if (firstBackground < 0) return
+    const tail = pending.slice(firstBackground)
+    const user = tail.filter(message => message.source?.kind === 'user')
+    if (user.length === 0) return
+    const background = tail.filter(message => message.source?.kind !== 'user')
+    inbox.splice('next-turn', firstBackground, tail.length, [...user, ...background])
+  }
+
   // Renders one jobs.read() result the way tool-jobs' renderModelDelta does:
   // stdout and unlabeled chunks joined, then a [stderr] section, then a
   // dropped-output note when the ring lost bytes.
@@ -258,6 +273,10 @@ export function install(rt) {
         if (isUserSteer(event)) {
           wake(track.steerWaiters, true)
           scheduleCut(id)
+        }
+        if (event.data?.target === 'next-turn' && rt.isMain?.(rt.chatOwners.get(id))
+          && (event.data.inserted ?? []).some(message => message.source?.kind === 'user')) {
+          queueMicrotask(() => prioritizeMainInbox(id))
         }
         break
     }

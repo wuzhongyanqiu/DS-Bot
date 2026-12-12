@@ -128,3 +128,4 @@ export const HISTORY_TIMEOUT_MS = 20_000
 export const ASIDE_LIMIT = 'Answer cut off at the output limit.'
 
 export const STEER_CUT = 'ds-bot/steer'
+export const NO_MEMORY_MODEL = 'bot/no-memory-model'

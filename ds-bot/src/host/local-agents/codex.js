@@ -29,8 +29,21 @@ export class CodexEngine {
     return thread
   }
 
-  async ensure() {
-    if (this.peer !== undefined) return this.peer
+  ensure() {
+    if (this.starting !== undefined) return this.starting
+    if (this.peer !== undefined) return Promise.resolve(this.peer)
+    // Other sessions must wait for initialize, including its capabilities.
+    const starting = this.initialize().catch(error => {
+      if (this.starting === starting) void this.close()
+      throw error
+    }).finally(() => {
+      if (this.starting === starting) this.starting = undefined
+    })
+    this.starting = starting
+    return starting
+  }
+
+  async initialize() {
     const bin = this.findExecutable(this.engine.command)
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     const child = spawnAgent(bin, this.engine.args ?? [], {
@@ -41,6 +54,7 @@ export class CodexEngine {
     this.child = child
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
+    child.on('error', error => peer.close(error))
     child.on('exit', () => {
       peer.close(new Error(`${this.engine.name} exited`))
       // A process close() let go of must not take the one that replaced it along.
@@ -75,6 +89,9 @@ export class CodexEngine {
       case 'turn/completed': {
         if (thread === undefined) break
         const turn = params?.turn ?? {}
+        // A delayed interrupt acknowledgement can follow the next turn/start.
+        if (turn.id !== undefined && thread.turnId !== undefined && turn.id !== thread.turnId) break
+        thread.turnId = undefined
         if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed') })
         else thread.push({ type: 'done', reason: 'stop' })
         break
@@ -130,11 +147,13 @@ export class CodexEngine {
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : {}),
       ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
     }
+    thread.resumed = false
     if (thread.threadId !== undefined) {
       try {
         // thread/resume takes the same params, plus the thread id. The instructions it
         // was started with stay: they are not sent again here.
         await peer.request('thread/resume', { threadId: thread.threadId, ...params }, { timeout: 30_000 })
+        thread.resumed = true
         return thread
       } catch {
         thread.threadId = undefined
@@ -164,7 +183,9 @@ export class CodexEngine {
   }
 
   async steer(thread, text) {
-    await this.peer?.request('turn/steer', { threadId: thread.threadId, input: [{ type: 'text', text }] }, { timeout: 15_000 }).catch(() => {})
+    const expectedTurnId = thread.turnId
+    if (expectedTurnId === undefined || this.peer === undefined) throw new Error('The Codex turn has already ended.')
+    await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: [{ type: 'text', text }] }, { timeout: 15_000 })
   }
 
   cancel(thread) {
@@ -202,6 +223,7 @@ export class CodexEngine {
   async close() {
     const child = this.child
     this.child = undefined
+    this.starting = undefined
     this.peer = undefined
     if (child !== undefined) {
       child.kill('SIGTERM')

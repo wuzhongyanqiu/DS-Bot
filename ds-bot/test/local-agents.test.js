@@ -110,6 +110,34 @@ test('each DS Bot Session maps to its own CLI session', async (t) => {
   assert.notEqual(records.own.cliSessionId, records.group.cliSessionId)
 })
 
+test('agy sessions isolate the same Bot’s private and group chats and release idle workers', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  for (const id of ['main-own', 'main-group', 'specialist-a', 'specialist-b']) {
+    const result = await collect(adapter.stream(options(id, [user('m1', id)], { provider: 'local-agy-cli' })))
+    assert.equal(result.finish.kind, 'stop')
+  }
+  const engine = id => adapter.live.get(id).engine
+  assert.equal(new Set(['main-own', 'main-group', 'specialist-a', 'specialist-b'].map(engine)).size, 4)
+  await adapter.closeSession('main-group')
+  assert.equal(adapter.engines.size, 3)
+  assert.equal(engine('main-own').child.killed, false)
+})
+
+test('waiting ACP prompts keep user input ahead of background input in arrival order', async (t) => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const live = await adapter.liveFor(options('main-own', []))
+  live.state = 'running'
+  adapter.sendInput(live, 'report', undefined, undefined)
+  adapter.sendInput(live, 'first user prompt', undefined, 'high', true)
+  adapter.sendInput(live, 'schedule', undefined, undefined)
+  adapter.sendInput(live, 'second user prompt', undefined, 'low', true)
+  assert.deepEqual(live.queue.map(({ text, effort }) => [text, effort]), [
+    ['first user prompt', 'high'], ['second user prompt', 'low'], ['report', undefined], ['schedule', undefined],
+  ])
+})
+
 test('the MCP bridge suspends the turn and the next stream answers it', async (t) => {
   const adapter = makeAdapter()
   t.after(() => adapter.dispose())

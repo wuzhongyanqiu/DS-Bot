@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { GONE, REVIEW_MEMORY_MAX, ROUTED, TEAM_SHARED, bodySize, cleanDay, cleanEntry, cleanTopic, isPinned, parseReview, reviewEntries } from './memory-entries.js'
 import { REVIEW_CHANGES_MAX, reviewRequest, reviewSystem, writtenIn } from './memory-copy.js'
 import { speakerOf } from '../shared/mentions.js'
+import { NO_MEMORY_MODEL } from './constants.js'
 
 // The memory review reads at most this much of what is new, newest kept first.
 const REVIEW_DELAY_MS = 2_000
@@ -375,7 +376,7 @@ export function installReview(rt, memory) {
       try {
         if (rt.readOnly() === undefined) await (waited.roomId === undefined ? reviewChat(waited) : reviewGroup(waited))
       } catch (error) {
-        rt.warn('ds-bot: memory review of %s failed: %s', waited.key, error?.message ?? error)
+        if (error?.code !== NO_MEMORY_MODEL) rt.warn('ds-bot: memory review of %s failed: %s', waited.key, error?.message ?? error)
       } finally {
         reviewsRunning -= 1
       }

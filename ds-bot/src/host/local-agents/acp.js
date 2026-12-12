@@ -28,8 +28,21 @@ export class AcpEngine {
     this.listed = { modes: [], configOptions: [] }
   }
 
-  async ensure() {
-    if (this.peer !== undefined) return this.peer
+  ensure() {
+    if (this.starting !== undefined) return this.starting
+    if (this.peer !== undefined) return Promise.resolve(this.peer)
+    // Other sessions must wait for initialize, including its capabilities.
+    const starting = this.initialize().catch(error => {
+      if (this.starting === starting) void this.close()
+      throw error
+    }).finally(() => {
+      if (this.starting === starting) this.starting = undefined
+    })
+    this.starting = starting
+    return starting
+  }
+
+  async initialize() {
     const bin = this.engine.command.startsWith('/') || this.engine.command.startsWith('~')
       ? this.findExecutable(this.engine.command)
       : this.findExecutable(this.engine.command)
@@ -42,6 +55,7 @@ export class AcpEngine {
     this.child = child
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
+    child.on('error', error => peer.close(error))
     child.on('exit', (code, signal) => {
       peer.close(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`))
       // A process close() let go of must not take the one that replaced it along.
@@ -147,9 +161,11 @@ export class AcpEngine {
     const mcpServers = serversFor(mcp, this.caps)
     const params = { cwd, mcpServers }
     let reply
+    session.resumed = false
     if (resumeId !== undefined) {
       try {
         reply = await peer.request('session/load', { ...params, sessionId: resumeId }, { timeout: 30_000 })
+        session.resumed = true
       } catch {
         reply = await peer.request('session/new', params, { timeout: 60_000 })
       }
@@ -217,6 +233,7 @@ export class AcpEngine {
   async close() {
     const child = this.child
     this.child = undefined
+    this.starting = undefined
     this.peer = undefined
     if (child !== undefined) {
       child.kill('SIGTERM')

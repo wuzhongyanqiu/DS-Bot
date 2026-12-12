@@ -51,6 +51,8 @@ function digestChunks(messages) {
 // Marks the one retry of a turn whose saved Claude conversation was gone.
 const RESUME_RETRIED = Symbol('resume retried')
 
+const abortedTurn = () => ({ type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } })
+
 export class LocalAgentAdapter extends LlmAdapter {
   // deps: {rt, findExecutable, spawnEngine(kind,route,engine), record(sessionId),
   //        saveRecord, dropRecord, presetFor(sessionId), toolsFor(options), signInHint(route),
@@ -58,7 +60,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   constructor(deps) {
     super()
     this.deps = deps
-    this.engines = new Map()   // route -> engine driver
+    this.engines = new Map()   // route, or route and session for agy
     this.live = new Map()      // sessionId -> live session
     this.modelCache = new Map()
     this.probes = new Map()    // route -> the probe under way
@@ -72,13 +74,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   providerRetryPolicy() { return undefined }
   imageRequestPricing() { return undefined }
 
-  engine(route) {
-    let driver = this.engines.get(route)
+  engine(route, key = route) {
+    let driver = this.engines.get(key)
     if (driver === undefined) {
       const spec = engineOf(route, this.deps.customAgents())
       if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'NO_ADAPTER')
       driver = this.deps.spawnEngine(spec.kind, route, spec)
-      this.engines.set(route, driver)
+      this.engines.set(key, driver)
     }
     return driver
   }
@@ -140,8 +142,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   async liveFor(options) {
     const sessionId = String(options.sessionId)
     let live = this.live.get(sessionId)
-    const record = this.deps.record(sessionId)
     const route = options.provider
+    const saved = this.deps.record(sessionId)
+    const record = saved?.route === undefined || saved.route === route ? saved : undefined
+    // agy binds team tools to the process. Private and group chats need
+    // independent workers even when both belong to the same Bot.
+    const engineKey = route === 'local-agy-cli' ? JSON.stringify([route, sessionId]) : route
     if (live !== undefined && !live.dead && live.route === route) {
       // An agent CLI can exit between the spawn and its first message (a failed
       // sign-in, for one): the cached bridge is dead, so the next call starts a
@@ -156,14 +162,14 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       // A CLI takes its model when its session opens. Another model reopens the same
       // CLI session as soon as no turn runs in it.
-      if (live.model === options.model || live.state !== 'idle') return live
+      if (live.state !== 'idle' || (live.model === options.model && live.engineKey === engineKey)) return live
       await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = engineOf(route, this.deps.customAgents())
     if (spec === undefined) throw new LlmError(`Unknown local agent ${route}`, 'LOCAL_AGENT_MISSING')
-    const engine = this.engine(route)
+    const engine = this.engine(route, engineKey)
     live = {
-      sessionId, route, spec, engine, dead: false,
+      sessionId, route, spec, engine, engineKey, dead: false,
       record,
       cliSessionId: record?.cliSessionId,
       handed: record?.handedId,
@@ -217,12 +223,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     for (const waiter of live.waiters.splice(0)) waiter({ type: 'done', reason: 'stop' })
     const stillUsed = [...this.live.values()].some(other => other.engine === live.engine && !other.dead)
-    if (!stillUsed) await live.engine.close?.().catch(() => {})
+    if (!stillUsed) {
+      if (live.engineKey !== live.route) this.engines.delete(live.engineKey)
+      await live.engine.close?.().catch(() => {})
+    }
   }
 
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
   stopTurn(live, reason) {
     live.state = 'idle'
+    live.armIdle?.()
     live.queue.length = 0
     if (live.engineSession !== undefined) live.engine.cancel?.(live.engineSession)
     live.mcp?.failAll(new Error(reason))
@@ -292,6 +302,10 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
+    if (options.signal?.aborted) {
+      yield abortedTurn()
+      return
+    }
     const live = await this.liveFor(options)
 
     // What the request carries past the last handed message. When the marker is
@@ -340,11 +354,17 @@ export class LocalAgentAdapter extends LlmAdapter {
     const cwd = live.cwd ?? await this.deps.cwdFor(sessionId)
     live.cwd = cwd
 
+    if (options.signal?.aborted || live.dead) {
+      if (!live.dead) live.armIdle()
+      yield abortedTurn()
+      return
+    }
     const preset = this.deps.presetFor(sessionId)
     const mode = cliMode(live.spec.kind, preset)
     const instructions = system === '' ? undefined : system
 
-    const freshCli = live.cliSessionId === undefined
+    let freshCli = live.cliSessionId === undefined
+    let replay = fresh
     if (live.engineSession === undefined) {
       const openArgs = {
         cwd,
@@ -356,14 +376,30 @@ export class LocalAgentAdapter extends LlmAdapter {
         // Codex carries the team instructions as developer config on a new
         // thread; Claude gets them appended at spawn; ACP reads them in the
         // first prompt below.
-        instructions: live.spec.kind === 'codex' && freshCli ? instructions : undefined,
+        instructions: live.spec.kind === 'codex' ? instructions : undefined,
         system: live.spec.kind === 'claude' ? instructions : undefined,
       }
-      live.engineSession = await live.engine.open(sessionId, openArgs)
-        .catch(error => { throw toLlmError(error, live) })
+      try {
+        live.engineSession = await live.engine.open(sessionId, openArgs)
+      } catch (error) {
+        await this.closeLive(live)
+        throw toLlmError(error, live)
+      }
+      if (live.dead) {
+        yield abortedTurn()
+        return
+      }
       // A resumed CLI reports its id only with `system/init`: keep the saved one
       // in the meantime, or a resume that fails would erase it.
       const reportedId = live.engineSession.acpSessionId ?? live.engineSession.threadId ?? live.engineSession.cliSessionId
+      // A failed resume can open a new CLI conversation. The handed marker
+      // belongs to the old one, even if a new process recycled its id.
+      if (!freshCli && (live.engineSession.resumed === false || (reportedId !== undefined && reportedId !== live.cliSessionId))) {
+        freshCli = true
+        replay = true
+        live.handed = undefined
+        live.promptHash = undefined
+      }
       if (reportedId !== undefined) live.cliSessionId = reportedId
       live.started = true
       // The session's events feed this Session's queue: a call from any engine
@@ -391,7 +427,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
 
-    let promptText = fresh ? renderReplay(messages, system)
+    if (options.signal?.aborted || live.dead) {
+      if (!live.dead) live.armIdle()
+      yield abortedTurn()
+      return
+    }
+    let promptText = replay ? renderReplay(messages, system)
       : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
     let sentInstructions = live.spec.kind !== 'acp' && freshCli && instructions !== undefined
     // A new CLI session gets its instructions in the open args or the replay;
@@ -407,7 +448,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     if (promptText !== '') {
-      this.sendInput(live, promptText, options.signal, options.reasoningEffort)
+      const userPriority = this.deps.prioritizeUser?.(sessionId) && remaining.some(message => message.source?.kind === 'user')
+      this.sendInput(live, promptText, options.signal, options.reasoningEffort, userPriority)
       if (sentInstructions) live.promptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (freshCli || sentInstructions)) live.promptHash = promptHash
@@ -415,6 +457,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (live.spec.kind === 'acp' && freshCli && promptText === '' && instructions !== undefined) {
       this.sendInput(live, `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`, options.signal, options.reasoningEffort)
       live.promptHash = promptHash
+    }
+
+    // An unchanged history starts no CLI turn.
+    // Nothing can wake drain until a real prompt is sent.
+    if (live.state === 'idle' && live.events.length === 0) {
+      live.armIdle()
+      yield { type: 'finish', reason: { kind: 'stop' } }
+      return
     }
 
     // The last DSH message is handed now; a later call sends only what follows.
@@ -450,9 +500,15 @@ export class LocalAgentAdapter extends LlmAdapter {
   // ends, inside the same stream). The prompt request itself stays open for
   // the whole turn (ACP session/prompt ends when the agent's turn does), so it
   // is sent but not awaited; a send failure lands in the queue as an error.
-  sendInput(live, text, signal, effort) {
+  sendInput(live, text, signal, effort, userPriority = false) {
     if (live.state !== 'idle') {
-      if (live.spec.kind === 'acp') { live.queue.push(text); return }
+      if (live.spec.kind === 'acp') {
+        const input = { text, effort, userPriority }
+        const background = userPriority ? live.queue.findIndex(entry => !entry.userPriority) : -1
+        if (background < 0) live.queue.push(input)
+        else live.queue.splice(background, 0, input)
+        return
+      }
       try {
         Promise.resolve(live.engine.steer?.(live.engineSession, text))
           .catch(error => live.push({ type: 'error', error }))
@@ -507,7 +563,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       const event = await Promise.race([live.next(), abortPromise]).catch(error => ({ type: 'abort', error }))
       if (event.type === 'abort') {
         this.stopTurn(live, 'the turn was stopped')
-        yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
+        yield abortedTurn()
         return
       }
       switch (event.type) {
@@ -577,7 +633,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (!live.dead && live.engineSession !== undefined) {
             const next = live.queue.shift()
             if (next !== undefined) {
-              this.sendInput(live, next, options.signal, options.reasoningEffort)
+              this.sendInput(live, next.text, options.signal, next.effort)
               break
             }
           }
@@ -586,6 +642,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         case 'error': {
           live.state = 'idle'
+          live.armIdle?.()
           throw toLlmError(event.error, live)
         }
         default: break

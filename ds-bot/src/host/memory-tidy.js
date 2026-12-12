@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { NO_MEMORY_MODEL } from './constants.js'
 import { HEADING, MAIN, addLink, cleanEntry, cleanTopic, entryId, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink } from './memory-entries.js'
 import { tidyRequest, tidySystem } from './memory-copy.js'
 
@@ -238,8 +239,15 @@ export function installTidy(rt, memory) {
     running = true
     try {
       await rt.load()
-      const job = jobs().find(due)
-      if (job !== undefined) await tidy(job)
+      for (const job of jobs()) {
+        if (!due(job)) continue
+        try {
+          await tidy(job)
+          break
+        } catch (error) {
+          if (error?.code !== NO_MEMORY_MODEL) throw error
+        }
+      }
     } catch (error) {
       rt.warn('ds-bot: the memory tidy failed: %s', error?.message ?? error)
     } finally {

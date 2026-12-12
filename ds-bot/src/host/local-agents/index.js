@@ -87,6 +87,7 @@ export function install(rt) {
     customAgents,
     findExecutable,
     spawnEngine,
+    prioritizeUser: sessionId => rt.isMain(rt.chatOwners.get(sessionId)),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
     record: sessionId => store().sessions[sessionId],
     saveRecord: (sessionId, record) => {
