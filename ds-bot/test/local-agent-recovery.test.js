@@ -31,7 +31,9 @@ function setup(t, record) {
         async request(method, params) {
           switch (method) {
             case 'session/load':
-            case 'thread/resume': throw new Error('no such session')
+            case 'thread/resume':
+              if ((params.sessionId ?? params.threadId) === 'lost') throw new Error('no such session')
+              return { sessionId: params.sessionId }
             case 'session/new': return { sessionId: 'new' }
             case 'thread/start': return { thread: { id: 'new' } }
             case 'session/prompt':
@@ -118,4 +120,20 @@ test('an aborted open leaves the first message available for retry', async t => 
   assert.deepEqual(prompts, [])
   assert.equal(await ask(adapter, history), 'stop')
   assert.match(prompts[0], /try again/)
+})
+
+test('a follow-up during ACP startup supersedes the cancelled prompt', async t => {
+  const { adapter, prompts } = setup(t)
+  const controller = new AbortController()
+  const live = await adapter.liveFor({ provider: 'local-agy-cli', sessionId: 'one', model: 'default' })
+  const open = live.engine.open.bind(live.engine)
+  live.engine.open = async (...args) => {
+    const session = await open(...args)
+    controller.abort({ kind: 'hook', reason: 'ds-bot/steer' })
+    return session
+  }
+  const first = user('old', 'superseded')
+  assert.equal(await ask(adapter, [first], { signal: controller.signal }), 'aborted')
+  assert.equal(await ask(adapter, [first, user('follow', 'new direction')]), 'stop')
+  assert.equal(prompts.at(-1), 'new direction')
 })

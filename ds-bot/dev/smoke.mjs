@@ -71,9 +71,12 @@ async function settle() {
   let since = Date.now()
   while (Date.now() < deadline) {
     await sleep(400)
-    const { activity = {} } = await api('state')
+    // A group's first turn may still be attaching its tools before the
+    // mock sees a prompt. The private-chat activity list omits those turns.
+    const { activity = {}, work } = await api('state')
+    const groupBusy = Object.values(work?.rooms ?? {}).some(members => members.length > 0)
     const now = mockLog().length
-    if (now !== calls || Object.keys(activity).length > 0) {
+    if (now !== calls || groupBusy || Object.keys(activity).length > 0) {
       calls = now
       since = Date.now()
     } else if (Date.now() - since >= QUIET_MS) {

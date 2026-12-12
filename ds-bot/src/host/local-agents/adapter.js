@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { textOf } from '../text.js'
+import { STEER_CUT } from '../constants.js'
 import { engineOf, cliMode } from './engines.js'
 import { LoopbackMcp } from './mcp.js'
 
@@ -427,7 +428,11 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
 
-    if (options.signal?.aborted || live.dead) {
+    // A user steer supersedes the input being opened. Run the usual
+    // cancellation path so the ACP queue settles and the next prompt
+    // starts after the old input. Ordinary aborts leave it unread.
+    const cut = options.signal?.reason?.reason === STEER_CUT && live.spec.kind === 'acp'
+    if ((options.signal?.aborted && !cut) || live.dead) {
       if (!live.dead) live.armIdle()
       yield abortedTurn()
       return
