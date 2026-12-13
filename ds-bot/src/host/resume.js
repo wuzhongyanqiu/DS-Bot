@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, SOURCE_KIND, STEER_CUT } from './constants.js'
+import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
 import { textOf } from './text.js'
 
@@ -220,10 +220,22 @@ export function install(rt) {
         break
       }
       case 'user/message': {
-        if (event.data?.source?.kind !== SOURCE_KIND) break
-        // turns.js, installed earlier, has already claimed the turn's trigger.
+        const kind = event.data?.source?.kind
+        if (kind !== SOURCE_KIND && kind !== 'user' && kind !== REPLY_KIND) break
+        // turns.js, installed earlier, has already claimed or released the turn's trigger.
         const info = rt.live.get(id)?.info
-        update(id, record => (record === undefined || record.trigger !== undefined || info === undefined ? record
+        if (info === undefined) {
+          if (!rt.groupOwners.has(id) && (kind === 'user' || kind === REPLY_KIND)) {
+            update(id, (record) => {
+              if (record === undefined || record.trigger === undefined) return record
+              const { trigger: _trigger, resumed: _resumed, ...rest } = record
+              return rest
+            })
+          }
+          break
+        }
+        if (kind !== SOURCE_KIND) break
+        update(id, record => (record === undefined || record.trigger !== undefined ? record
           : { ...record, trigger: triggerOf(info), ...(info.resumed ? { resumed: true } : {}) }))
         break
       }
