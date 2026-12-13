@@ -5,7 +5,7 @@
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash } from 'node:crypto'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
-import { textOf } from '../text.js'
+import { textOf, visibleText } from '../text.js'
 import { STEER_CUT } from '../constants.js'
 import { engineOf, cliMode } from './engines.js'
 import { LoopbackMcp } from './mcp.js'
@@ -327,12 +327,19 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.pending.delete(message.toolCallId)
       pending.resolve({ text: textOf(message.content) || (message.isError ? 'the call failed' : ''), isError: message.isError === true })
     }
-    // The loop's runtime-context user messages are context, not input: they
-    // fold into the next prompt or steer, never start a prompt on their own.
+    // The loop's runtime-context, time-context and snapshot user messages are
+    // passive context, not input: they fold into the next real prompt or steer,
+    // never start a prompt on their own and never resolve a pending card call.
+    const isContextOnly = message => message?.role === 'user'
+      && (message.source?.kind === 'runtime-context'
+        || message.source?.kind === 'time-context'
+        || message.source?.kind === 'ds-bot-time-context'
+        || message.source?.kind === 'system-reminder'
+        || message.source?.form === 'snapshot')
     const contextText = delta
-      .filter(message => message.role === 'user' && message.source?.kind === 'runtime-context')
-      .map(message => textOf(message.content)).filter(text => text !== '').join('\n')
-    const users = delta.filter(message => message.role === 'user' && message.source?.kind !== 'runtime-context')
+      .filter(isContextOnly)
+      .map(message => textOf(message.content)).filter(text => visibleText(text) !== '').join('\n')
+    const users = delta.filter(message => message.role === 'user' && !isContextOnly(message) && visibleText(textOf(message.content)) !== '')
     // The first open bridged call that is not an approval may take the user's
     // next message as its answer; the rest of the input is new.
     const openCall = [...live.pending.entries()].find(([, entry]) => entry.name !== APPROVE_TOOL)
@@ -437,8 +444,23 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield abortedTurn()
       return
     }
-    let promptText = replay ? renderReplay(messages, system)
-      : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
+    const userTexts = remaining.map(message => textOf(message.content)).filter(text => visibleText(text) !== '')
+    const hasActionableReplay = !replay || messages.some(message => message.role !== 'system'
+      && !isContextOnly(message)
+      && (message.role !== 'user' || visibleText(textOf(message.content)) !== ''))
+    let promptText = ''
+    if (replay) {
+      if (hasActionableReplay) promptText = renderReplay(messages, system)
+    } else if (userTexts.length > 0) {
+      const parked = live.pendingContext ?? ''
+      live.pendingContext = ''
+      promptText = [parked, contextText, ...userTexts].filter(text => visibleText(text) !== '').join('\n\n')
+    } else if (contextText !== '') {
+      // Park metadata-only context until the next real prompt instead of
+      // starting or queueing a standalone metadata turn.
+      const combined = [live.pendingContext ?? '', contextText].filter(Boolean).join('\n')
+      live.pendingContext = combined.length > 8 * 1024 ? combined.slice(-8 * 1024) : combined
+    }
     let sentInstructions = live.spec.kind !== 'acp' && freshCli && instructions !== undefined
     // A new CLI session gets its instructions in the open args or the replay;
     // the "updated" line is only for a session that saw older ones.
@@ -459,7 +481,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (freshCli || sentInstructions)) live.promptHash = promptHash
     }
-    if (live.spec.kind === 'acp' && freshCli && promptText === '' && instructions !== undefined) {
+    if (live.spec.kind === 'acp' && freshCli && promptText === '' && instructions !== undefined && hasActionableReplay) {
       this.sendInput(live, `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`, options.signal, options.reasoningEffort)
       live.promptHash = promptHash
     }

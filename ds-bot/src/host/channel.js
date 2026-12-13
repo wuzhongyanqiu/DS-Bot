@@ -6,6 +6,7 @@ import { install as installSide } from './side.js'
 import { install as installTts } from './tts.js'
 import { install as installImageGen } from './imagegen.js'
 import { handoffReply, questionReply, viewReply } from './parts.js'
+import { visibleText } from './text.js'
 import { validateViewAnswer } from 'deep-view/core'
 import { COLORS, EXTRA_COLORS, ISOLATION_PASSCODE_HASH, ISOLATION_TOOLS, ROUTE } from './constants.js'
 
@@ -646,7 +647,7 @@ export function install(rt) {
           return ok({ id })
         }
         case 'send': {
-          const text = String(body.text ?? '').trim()
+          const text = visibleText(body.text)
           const ids = Array.isArray(body.images) ? body.images.map(String) : []
           if ((text === '' && ids.length === 0) || typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           const images = ids.map(id => staged.get(id))
@@ -872,6 +873,9 @@ export function install(rt) {
   // part of either resolves to its current part. `content` is the prompt blocks DSH
   // takes (text, image, file receipts); `requestId` lands on the message's source.
   async function sendUser({ sessionId: ref, content, requestId = randomUUID() }) {
+    const blocks = (Array.isArray(content) ? content : []).filter(block => block !== null && typeof block === 'object'
+      && (block.type !== 'text' || visibleText(block.text) !== ''))
+    if (blocks.length === 0) return false
     const past = rt.pastOwners.get(ref)
     const room = rt.roomOf(ref)
     const sessionId = rt.botOf(ref) ? rt.chatOf(ref)
@@ -883,7 +887,7 @@ export function install(rt) {
       requestId,
       sessionId,
       mode: 'queue',
-      content,
+      content: blocks,
     }, AbortSignal.timeout(30_000))
   }
 

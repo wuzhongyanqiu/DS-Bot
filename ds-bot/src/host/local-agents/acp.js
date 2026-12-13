@@ -26,6 +26,7 @@ export class AcpEngine {
     this.caps = {}
     // The modes and options this CLI listed last, for a reply that lists none.
     this.listed = { modes: [], configOptions: [] }
+    this.mcpMountGraceMs = engine?.mcpMountGraceMs ?? 1_500
   }
 
   ensure() {
@@ -74,7 +75,13 @@ export class AcpEngine {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: CLIENT,
     }, { timeout: 30_000 })
-    this.caps = { mcpHttp: reply?.agentCapabilities?.mcpCapabilities?.http === true, mcpSse: reply?.agentCapabilities?.mcpCapabilities?.sse === true }
+    const antigravity = /antigravity/i.test(String(reply?.agentInfo?.name ?? ''))
+      || reply?.agentCapabilities?._meta?.antigravity !== undefined
+    this.caps = {
+      mcpHttp: reply?.agentCapabilities?.mcpCapabilities?.http === true,
+      mcpSse: reply?.agentCapabilities?.mcpCapabilities?.sse === true,
+      eagerMcp: antigravity || this.engine.verifyMcpMount === true,
+    }
     return peer
   }
 
@@ -156,23 +163,54 @@ export class AcpEngine {
 
   // A new or resumed ACP session for one DS Bot Session.
   async open(dshSessionId, { cwd, mcp, resumeId, preset, model }) {
-    const peer = await this.ensure()
-    const session = this.sessionFor(dshSessionId)
-    const mcpServers = serversFor(mcp, this.caps)
-    const params = { cwd, mcpServers }
-    let reply
-    session.resumed = false
-    if (resumeId !== undefined) {
-      try {
-        reply = await peer.request('session/load', { ...params, sessionId: resumeId }, { timeout: 30_000 })
-        session.resumed = true
-      } catch {
-        reply = await peer.request('session/new', params, { timeout: 60_000 })
+    let peer = await this.ensure()
+    let session = this.sessionFor(dshSessionId)
+    const openOnce = async (activePeer, loadId) => {
+      const mcpServers = serversFor(mcp, this.caps)
+      const params = { cwd, mcpServers }
+      const mountBefore = mcp?.mountCount ?? 0
+      let reply
+      session.resumed = false
+      if (loadId !== undefined) {
+        try {
+          reply = await activePeer.request('session/load', { ...params, sessionId: loadId }, { timeout: 30_000 })
+          session.resumed = true
+        } catch {
+          reply = await activePeer.request('session/new', params, { timeout: 60_000 })
+        }
+      } else {
+        reply = await activePeer.request('session/new', params, { timeout: 60_000 })
       }
-    } else {
-      reply = await peer.request('session/new', params, { timeout: 60_000 })
+      const mounted = mcp === undefined || mcpServers.length === 0 || this.caps.eagerMcp !== true
+        || typeof mcp.waitForMount !== 'function'
+        || await mcp.waitForMount(mountBefore, this.mcpMountGraceMs)
+      return { reply, mounted }
     }
-    session.acpSessionId = reply?.sessionId ?? resumeId
+    const respawn = async () => {
+      if (this.sessions.size <= 1) await this.close()
+      peer = await this.ensure()
+      session = this.sessionFor(dshSessionId)
+    }
+
+    let { reply, mounted } = await openOnce(peer, resumeId)
+    if (!mounted) {
+      // Eager-MCP ACP agents (such as Antigravity CLI) mount MCP best-effort
+      // and return a session id even when dsbot failed to attach. Respawn and
+      // retry once; if session/load still skips dsbot, fall back to session/new
+      // so the adapter replays context into a session with dsbot mounted.
+      const hadResume = resumeId !== undefined && session.resumed === true
+      await respawn()
+      ;({ reply, mounted } = await openOnce(peer, hadResume ? resumeId : undefined))
+      if (!mounted && hadResume) {
+        await respawn()
+        ;({ reply, mounted } = await openOnce(peer, undefined))
+      }
+      if (!mounted) {
+        if (this.sessions.size <= 1) await this.close()
+        throw Object.assign(new Error(`${this.engine.name} opened without mounting the dsbot MCP server`), { code: 'LOCAL_AGENT_MCP_UNMOUNTED' })
+      }
+    }
+    session.acpSessionId = reply?.sessionId ?? (session.resumed ? resumeId : undefined)
     // Some agents list nothing on session/load: the session reads what this CLI
     // listed before rather than guessing a mode.
     const listed = this.remember(reply)
