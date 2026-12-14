@@ -3,6 +3,7 @@
 // threads; turns stream item notifications back.
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, spawnAgent } from './discover.js'
+import { toCodexInput } from './images.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
@@ -174,7 +175,7 @@ export class CodexEngine {
     const peer = await this.ensure()
     const reply = await peer.request('turn/start', {
       threadId: thread.threadId,
-      input: blocks.map(block => block.type === 'image' ? { type: 'image', url: block.url ?? block.data } : { type: 'text', text: block.text ?? '' }),
+      input: toCodexInput(blocks),
       // The app-server takes the level per turn and keeps it for the next ones.
       ...(effort === undefined ? {} : { effort }),
     }, { signal, timeout: 0 })
@@ -182,10 +183,11 @@ export class CodexEngine {
     return thread.turnId
   }
 
-  async steer(thread, text) {
+  async steer(thread, input) {
     const expectedTurnId = thread.turnId
     if (expectedTurnId === undefined || this.peer === undefined) throw new Error('The Codex turn has already ended.')
-    await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: [{ type: 'text', text }] }, { timeout: 15_000 })
+    const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
+    await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: toCodexInput(blocks) }, { timeout: 15_000 })
   }
 
   cancel(thread) {

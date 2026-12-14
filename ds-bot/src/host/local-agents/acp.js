@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, spawnAgent } from './discover.js'
 import { acpMode } from './engines.js'
+import { toAcpBlocks } from './images.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
@@ -80,6 +81,7 @@ export class AcpEngine {
     this.caps = {
       mcpHttp: reply?.agentCapabilities?.mcpCapabilities?.http === true,
       mcpSse: reply?.agentCapabilities?.mcpCapabilities?.sse === true,
+      promptImage: reply?.agentCapabilities?.promptCapabilities?.image !== false,
       eagerMcp: antigravity || this.engine.verifyMcpMount === true,
     }
     return peer
@@ -250,7 +252,8 @@ export class AcpEngine {
 
   async prompt(session, blocks, { signal }) {
     const peer = await this.ensure()
-    const reply = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: blocks }, { signal, timeout: 0 })
+    const prompt = toAcpBlocks(blocks, { supportsImage: this.caps.promptImage !== false })
+    const reply = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt }, { signal, timeout: 0 })
     reply.then(
       result => session.push({ type: 'done', reason: result?.stopReason ?? 'end_turn' }),
       error => session.push({ type: 'error', error }),

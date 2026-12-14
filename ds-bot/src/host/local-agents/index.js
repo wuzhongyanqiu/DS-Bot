@@ -108,6 +108,11 @@ export function install(rt) {
       }
     },
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    readImage: async (attachment, signal) => {
+      const attachments = ctx.get?.('attachments')
+      if (typeof attachments?.readImage !== 'function') return undefined
+      return attachments.readImage(attachment, signal)
+    },
     toolsFor: (options) => {
       // Only DS Bot's own team tools cross the bridge; the CLI keeps its own.
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action'])
