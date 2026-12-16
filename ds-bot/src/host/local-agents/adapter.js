@@ -92,7 +92,14 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (engineOf(route, this.deps.customAgents()) === undefined) return []
     const listed = [{ provider: route, id: 'default', name: 'CLI default' }, ...(this.modelCache.get(route) ?? [])]
     const used = (this.deps.usedModels?.(route) ?? []).filter(id => !listed.some(model => model.id === id))
-    return [...listed, ...used.map(id => ({ provider: route, id, name: id }))]
+    // On restart a saved model is already in use before its menu has queried the
+    // CLI. DSH validates the effort against this list even for restored Sessions.
+    const saved = route === 'local-codex-cli' && !this.modelCache.has(route)
+      ? this.deps.rt?.state?.localAgents?.codexReasoning : undefined
+    return [...listed, ...used.map((id) => {
+      const reasoning = saved?.find(entry => entry.id === id)?.reasoning
+      return { provider: route, id, name: id, ...(reasoning ? { reasoning } : {}) }
+    })]
   }
 
   // Asks one CLI what it serves, once. A failure is not kept, so the next look tries
@@ -115,6 +122,17 @@ export class LocalAgentAdapter extends LlmAdapter {
       const models = await engine.listModels({ cwd: this.deps.probeCwd(), mcp: undefined })
       this.modelCache.set(route, (models ?? []).filter(model => model.id !== 'default')
         .map(model => ({ provider: route, id: model.id, name: model.name ?? model.id, ...(model.reasoning ? { reasoning: model.reasoning } : {}) })))
+      // Keep only capabilities from a successful probe. The menu must still
+      // probe again after a restart, and a failed probe must not erase them.
+      if (route === 'local-codex-cli' && this.deps.rt?.state?.localAgents) {
+        const saved = this.deps.rt.state.localAgents
+        const levels = this.modelCache.get(route).filter(entry => entry.reasoning?.efforts?.length)
+          .map(({ id, reasoning }) => ({ id, reasoning }))
+        if (JSON.stringify(saved.codexReasoning ?? []) !== JSON.stringify(levels)) {
+          saved.codexReasoning = levels
+          await this.deps.rt.save()
+        }
+      }
     } catch { /* the menu still has the CLI's default */ }
     if (![...this.live.values()].some(other => other.engine === engine && !other.dead)) await engine.close?.().catch(() => {})
   }
