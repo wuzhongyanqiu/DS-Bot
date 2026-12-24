@@ -461,8 +461,10 @@ export function install(rt) {
 
   // A group Session is hidden as a whole, so its turns need no marking. A handoff
   // package that only opens a part is acknowledged with a fixed line, also hidden.
-  const claimTrigger = (sessionId, entry, info) => {
+  const stripRelayHeader = text => String(text ?? '').replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+  const claimTrigger = (sessionId, entry, info, text) => {
     entry.info = info
+    if (text !== undefined) entry.infoText = text
     // A turn that was stopped for a part switch brings its joined requests along.
     if (Array.isArray(info.joined) && info.joined.length > 0) {
       entry.joined = info.joined.filter(item => item?.info !== undefined && item.info !== null)
@@ -470,6 +472,29 @@ export function install(rt) {
     if (rt.groupOwners.has(sessionId)) return
     if ((expectsReply(info) && !answersUser(info)) || info.role === 'room' || (info.role === 'handoff' && info.resume !== true)) {
       markExchangeTurn(sessionId, entry.turn)
+    }
+  }
+  // A private-chat turn that receives a real user message must stay visible to the user
+  // and keep its reply with the user: any Bot trigger already attached to this turn
+  // (from steer carry, pending, or an earlier relay in the same turn) is demoted to run
+  // in its own dedicated deferred turn after this user turn finishes.
+  const releaseTriggerForUser = (sessionId, entry) => {
+    if (rt.groupOwners.has(sessionId) || rt.roomOf(sessionId) || entry.turn === undefined) return
+    unmarkExchangeTurn(sessionId, entry.turn)
+    const prev = entry.info
+    if (prev === undefined) return
+    const prevText = entry.infoText ?? ''
+    entry.info = undefined
+    entry.infoText = undefined
+    entry.carried = false
+    if ((expectsReply(prev) || prev.role === 'room') && !answersUser(prev)) {
+      if (!(entry.joined ?? []).some(joined => joined.info.exchangeId === prev.exchangeId)) {
+        entry.joined = [{ info: prev, text: prevText }, ...(entry.joined ?? [])]
+      }
+    } else if (prev.work !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), prev.work) && !expectsReply(prev)) {
+      if (!(entry.later ?? []).some(item => item.info.exchangeId === prev.exchangeId)) {
+        entry.later = [{ info: prev, text: prevText }, ...(entry.later ?? [])]
+      }
     }
   }
 
@@ -755,6 +780,7 @@ export function install(rt) {
         entry.shown = 0
         entry.step = undefined
         entry.info = undefined
+        entry.infoText = undefined
         entry.toolCount = 0
         entry.suppressedSubagent = false
         // A turn turned away before its first step may end without a turn/end.
@@ -770,7 +796,7 @@ export function install(rt) {
         if (entry.pending !== undefined) {
           claimedPending = entry.pending
           claimedPendingText = entry.pendingText
-          claimTrigger(id, entry, claimedPending)
+          claimTrigger(id, entry, claimedPending, claimedPendingText)
           entry.pending = undefined
           entry.pendingText = undefined
         }
@@ -785,7 +811,7 @@ export function install(rt) {
           entry.toolCount = carry.toolCount ?? 0
           entry.opened = true
           entry.carried = true
-          if (carry.info !== undefined) claimTrigger(id, entry, carry.info)
+          if (carry.info !== undefined) claimTrigger(id, entry, carry.info, carry.infoText)
           entry.joined = carry.joined
           // A request the carry displaced as this turn's trigger keeps its deferred
           // place, the same as a request that joins a running turn.
@@ -876,15 +902,18 @@ export function install(rt) {
             ...(source.goalId !== undefined ? { goalId: source.goalId } : {}),
           })
         } else if (source?.kind === SOURCE_KIND) {
+          const text = stripRelayHeader(textOf(event.data.content))
           if (entry.turn === undefined) {
             entry.pending = source
-            entry.pendingText = textOf(event.data.content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+            entry.pendingText = text
           }
-          else if (!opened) claimTrigger(id, entry, source)
+          else if (!opened) claimTrigger(id, entry, source, text)
           else if (source.work !== undefined && source.work !== rt.workOf?.(entry.info) && !expectsReply(source)) {
             // A result for other work than this turn's informs it, and comes back in a
             // turn of its own once this one ends, which goes on with that work.
-            entry.later = [...(entry.later ?? []), { info: source, text: textOf(event.data.content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '') }]
+            if (!(entry.later ?? []).some(item => item.info.exchangeId === source.exchangeId)) {
+              entry.later = [...(entry.later ?? []), { info: source, text }]
+            }
           } else if ((expectsReply(source) || source.role === 'room') && !answersUser(source)
             && source.exchangeId !== entry.info?.exchangeId
             && !(entry.joined ?? []).some(joined => joined.info.exchangeId === source.exchangeId)) {
@@ -892,7 +921,6 @@ export function install(rt) {
             // answered in a hidden turn of its own once the work is done, so the
             // sender never gets the turn's text. A failed-switch resume message
             // re-sends the trigger's own source; the same exchangeId must not join twice.
-            const text = textOf(event.data.content).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
             entry.joined = [...(entry.joined ?? []), { info: source, text }]
           }
           // A mid-turn relay that owes no reply only informs the turn: it neither
@@ -912,17 +940,25 @@ export function install(rt) {
           if (run !== undefined) {
             rt.takenWork?.(run.parent, run.id)
             const info = { kind: SOURCE_KIND, role: 'reply', work: run.parent, replyTo: run.id, exchangeId: run.id, senderSessionId: source.senderSessionId }
-            if (entry.turn === undefined) entry.pending = info
+            const noticeText = textOf(event.data.content)
+            if (entry.turn === undefined) {
+              entry.pending = info
+              entry.pendingText = noticeText
+            }
             else if (entry.info === undefined && !opened) {
               // DSH opens the turn before it records the message that filled its
               // inbox: a notice that opened the turn claims it, like the first
               // relay of a turn.
               entry.opened = true
               entry.answers = true
-              claimTrigger(id, entry, info)
-            } else if (rt.workOf?.(entry.info) !== run.parent) entry.later = [...(entry.later ?? []), { info, text: textOf(event.data.content) }]
+              claimTrigger(id, entry, info, noticeText)
+            } else if (rt.workOf?.(entry.info) !== run.parent
+              && !(entry.later ?? []).some(item => item.info.exchangeId === info.exchangeId)) {
+              entry.later = [...(entry.later ?? []), { info, text: noticeText }]
+            }
           }
         } else if (source?.kind === 'user' || source?.kind === REPLY_KIND) {
+          releaseTriggerForUser(id, entry)
           if (rt.roomOf(id) && source.kind === 'user') {
             const content = Array.isArray(event.data.content) ? event.data.content : []
             const images = content.filter(block => block?.type === 'image' && !block.offloaded).map(block => block.attachment)
@@ -987,7 +1023,7 @@ export function install(rt) {
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
-          entry.carry = { info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0 }
+          entry.carry = { info: entry.info, infoText: entry.infoText, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0 }
         }
         const info = entry.info
         const joined = entry.joined ?? []
@@ -1006,6 +1042,7 @@ export function install(rt) {
         const watched = entry.turn !== undefined
         entry.turn = undefined
         entry.info = undefined
+        entry.infoText = undefined
         entry.texts = []
         entry.shown = 0
         entry.step = undefined
@@ -1025,6 +1062,7 @@ export function install(rt) {
         for (const result of later) {
           void rt.deliver({
             fromId: result.info.senderSessionId,
+            ...(result.info.senderName ? { fromName: result.info.senderName } : {}),
             toId: rt.selfOf(id),
             text: result.text,
             role: result.info.role,
@@ -1032,6 +1070,7 @@ export function install(rt) {
             replyTo: result.info.replyTo,
             work: result.info.work,
             ...(result.info.roomId ? { roomId: result.info.roomId } : {}),
+            ...(result.info.resumed ? { resumed: true } : {}),
             deferred: true,
           }).catch(error => rt.warn('ds-bot: handing back a result failed: %s', error))
         }

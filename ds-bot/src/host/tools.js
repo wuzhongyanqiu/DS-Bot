@@ -129,12 +129,10 @@ export function install(rt) {
   // A tool that throws shows as failed in the chat, instead of as sent or stopped.
   const refuse = (message) => { throw new Error(message) }
 
-  // The works (handoffs.js) the calling turn does: what it answers, and the requests
-  // that joined it.
-  const worksOf = (exec) => {
-    const turn = rt.live.get(exec.agent?.id)
-    return [rt.workOf(turn?.info), ...(turn?.joined ?? []).map(joined => rt.workOf(joined.info))].filter(Boolean)
-  }
+  // The work (handoffs.js) the calling turn itself answers. Requests that merely
+  // joined a running turn (`turn.joined`) are deferred to dedicated turns of their
+  // own, so delegations made during this turn must never attach to them.
+  const worksOf = (exec) => [rt.workOf(rt.live.get(exec.agent?.id)?.info)].filter(Boolean)
   const tooLong = text => `Not sent: the message has ${text.length} characters, more than ${MESSAGE_INLINE_MAX}, and this DeepSeek Harness cannot send it as a file. Write it to a file in your working folder and send its path instead.`
 
   // Work for a group stays in it: from a group Session, message_bot calls a member there
