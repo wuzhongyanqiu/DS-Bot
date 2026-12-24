@@ -111,7 +111,11 @@ test('a phone write that moved the team carries the new state in its reply', asy
   const link = phone(offer, { pairingCode: offer.code, name: 'Pixel' })
   await link.client.connect()
 
-  const before = (await link.client.rpc('bot', { endpoint: 'state', payload: {} })).value.revision
+  // A newly opened QR on the desktop must not reach an existing native phone.
+  await desk.call('phone-pair', {})
+  const remote = (await link.client.rpc('bot', { endpoint: 'state', payload: {} })).value
+  assert.equal(remote.phone.pairing, null)
+  const before = remote.revision
 
   // The write reply doubles as the `state` answer the phone would have asked for.
   const written = await link.client.rpc('bot', { endpoint: 'update-bot', payload: { id: 'm1', color: '#112233' }, state: { since: before, avatars: 'ref' } })
@@ -155,4 +159,28 @@ test('a bare Server host means the link path; a dead Server shows why', async (t
   await desk.call('phone-set', { on: false })
   await desk.call('phone-set', { server: '' })
   assert.equal((await desk.call('state', {})).value.phone.server, DEFAULT_SERVER)
+})
+test('Safari pairs separately, cannot use native RPC, and loses access on revocation', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-safari-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const desk = open(home)
+  t.after(async () => { await desk.ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await desk.call('phone-set', { server: server.url, on: true })
+  await until(() => desk.call('state', {}), s => s.value.phone.status === 'online')
+  const { pairing } = (await desk.call('phone-pair', {})).value
+  const url = new URL(pairing.browserUri)
+  assert.equal(url.pathname, '/web/')
+  assert.equal(url.search, '')
+  const offer = parsePairingUri(new URLSearchParams(url.hash.slice(1)).get('pair'))
+  assert.equal(offer.device, 'browser')
+  assert.ok(offer.code !== parsePairingUri(pairing.uri).code)
+  const browser = phone(offer, { name: 'Safari', pairingCode: offer.code })
+  await browser.client.connect()
+  assert.deepEqual(await browser.client.rpc('review', { op: 'list' }), [])
+  await assert.rejects(browser.client.rpc('bot', { endpoint: 'state' }))
+  await assert.rejects(browser.client.rpc('review', { op: 'file', id: '../state.json' }))
+  const closed = new Promise(resolve => browser.client.onClose(resolve))
+  await desk.call('phone-remove', { id: deviceIdFor(browser.keys.publicKey) })
+  await closed
+  await assert.rejects(phone(offer, {}, browser.keys, browser.token).client.connect())
 })

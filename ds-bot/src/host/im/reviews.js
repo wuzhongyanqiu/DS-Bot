@@ -1,0 +1,251 @@
+import { randomUUID } from 'node:crypto'
+import { beginDiff, collectFiles, finishDiff, readDelivery, reviewRoot, reviewText } from './review-files.js'
+
+const LIFE = 24 * 60 * 60 * 1000
+const MAX = 32
+const command = /^(?:\/(help|review|files|status|diff|file)(?:\s+(\d{1,3}))?|(帮助|验收|文件|进度|改动)\s*(\d{1,3})?)$/i
+const aliases = { 帮助: 'help', 验收: 'review', 文件: 'files', 进度: 'status', 改动: 'diff' }
+const unavailable = () => new Error('Review unavailable')
+
+// Volatile by design. A device receives the same public answer as a paired direct
+// chat. It cannot name an arbitrary bot, directory, group, session or local path.
+export function createReviews(rt, { connection, resolveTarget, paired, enqueue, language }) {
+  const tasks = new Map()
+  const active = new Map()
+  const owners = new Map()
+  let cached
+  const forgetFile = () => {
+    clearTimeout(cached?.timer)
+    cached = undefined
+  }
+  const say = (zh, en) => language().startsWith('zh') ? zh : en
+  const allowed = target => {
+    const bot = rt.botOf(target?.botId)
+    return bot && !bot.private && !bot.isolation && !target.roomId
+  }
+  const valid = task => {
+    if (!task || tasks.get(task.id) !== task || Date.now() - task.at > LIFE || rt.readOnly() !== undefined) return false
+    const conn = connection(task.connId)
+    const chat = conn?.chats?.[task.chat.key]
+    if (!chat || chat.kind !== 'direct' || conn.enabled === false || conn.platform !== 'wecom' || !paired(conn, task.sender)) return false
+    const target = resolveTarget(conn, chat)
+    return allowed(target) && target.botId === task.target.botId && rt.chatOf(target.botId) === task.session &&
+      (rt.workDirOf(target) ?? rt.teamFolder()) === task.folder
+  }
+  const expire = task => {
+    tasks.delete(task.id)
+    if (cached?.task === task) forgetFile()
+    if (owners.get(task.session) === task) owners.set(task.session, null)
+    // Keep a tombstone through turn/end. Revocation must never restore fan-out mid-turn.
+    if (active.get(task.session) === task) active.set(task.session, null)
+  }
+  const sweep = () => {
+    for (const task of tasks.values()) if (!valid(task)) expire(task)
+  }
+  const remove = id => {
+    for (const task of tasks.values()) if (task.connId === id) expire(task)
+  }
+  const queue = (task, job) => {
+    if (valid(task)) enqueue(connection(task.connId), task.chat.key, { chat: task.chat, valid: () => valid(task), ...job })
+  }
+  const url = task => rt.reviewUrl?.(task.id)
+  const link = task => url(task) ? '\n' + say('用 Safari 查看 ', 'Open in Safari ') + url(task) : ''
+  const files = task => task.files.map(({ name }, index) => (index + 1) + '. ' + name).join('\n')
+  const label = task => ({
+    queued: say('排队中', 'Queued'), running: say('处理中', 'In progress'),
+    ended: say('本轮已结束', 'Turn ended'), stopped: say('已中断', 'Interrupted'),
+  })[task.status]
+  const latest = (conn, msg) => [...tasks.values()].reverse().find(t => t.connId === conn.id && t.chat.key === msg.chat.key && t.sender === msg.sender.id && valid(t))
+  const canContinue = task => !task.superseded && ![...tasks.values()].some(other => other !== task && other.session === task.session && other.order > task.order)
+  const load = async (task, index) => {
+    if (!valid(task)) throw unavailable()
+    const file = await readDelivery(rt, task, index).catch(() => { throw unavailable() })
+    if (!valid(task)) throw unavailable()
+    return file
+  }
+  const deliver = (task, index) => {
+    if (!task.files[index]) {
+      queue(task, { text: say('没有这个编号，请发送「文件」查看列表。', 'Send /files for valid numbers.') })
+      return
+    }
+    queue(task, {
+      attachment: () => load(task, index),
+      failed: unknown => queue(task, { text: unknown
+        ? say('没有收到发送回执，请先检查聊天记录，避免重复发送。', 'Delivery uncertain. Check the chat before requesting again.')
+        : say('文件已变化、不可用或发送失败，请重新生成后再取。', 'Could not deliver this file. Ask for a fresh copy.') }),
+    })
+  }
+
+  let order = 0
+  async function start(conn, msg, target, content) {
+    if (conn.platform !== 'wecom' || msg.chat.kind !== 'direct' || !allowed(target)) return false
+    sweep()
+    if (tasks.size >= MAX) expire(tasks.values().next().value)
+    const id = randomUUID()
+    const task = {
+      id, order: ++order, at: Date.now(), chat: { key: msg.chat.key, kind: 'direct' }, sender: msg.sender.id,
+      connId: conn.id, target: { botId: target.botId }, session: rt.chatOf(target.botId),
+      status: 'queued', tests: [], title: reviewText(rt, msg.text ?? '').trim().slice(0, 90), text: '', steps: [],
+      files: [], total: 0, pending: Promise.resolve(), folder: rt.workDirOf(target) ?? rt.teamFolder(),
+    }
+    tasks.set(id, task)
+    try {
+      task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
+      if (task.root && rt.workDirOf(target)) task.baseline = await beginDiff(task.root).catch(() => undefined)
+      if (!valid(task)) throw unavailable()
+      for (const other of tasks.values()) {
+        if (other !== task && task.root && task.root === other.root && ['queued', 'running'].includes(other.status)) {
+          // Concurrent writers cannot be reliably attributed to one request.
+          other.baseline = task.baseline = undefined
+        }
+      }
+      await rt.sendUser({ sessionId: target.botId, content, requestId: 'im:wecom:review:' + id })
+      return true
+    } catch (error) {
+      expire(task)
+      throw error
+    }
+  }
+
+  function event(session, event) {
+    const id = session.id
+    const source = event.data?.source
+    if (event.type === 'turn/start' && !active.has(id)) owners.delete(id)
+    if (event.type === 'user/message' && source?.kind === 'user') {
+      const prev = active.get(id)
+      if (prev) prev.status = 'ended'
+      active.delete(id)
+      const request = String(source.rpcId ?? '')
+      const prefix = 'im:wecom:review:'
+      const task = request.startsWith(prefix) ? tasks.get(request.slice(prefix.length)) : undefined
+      if (request.startsWith(prefix)) {
+        if (task?.session !== id || !valid(task)) {
+          active.set(id, null)
+          owners.set(id, null)
+          return
+        }
+        owners.set(id, task)
+        active.set(id, task)
+        task.status = 'running'
+      } else {
+        owners.delete(id)
+        for (const entry of tasks.values()) if (entry.session === id) entry.superseded = true
+      }
+      return
+    }
+    const task = active.get(id)
+    if (!task) {
+      if (event.type === 'turn/end') active.delete(id)
+      return
+    }
+    if (event.type === 'tool/call') {
+      const name = String(event.data?.name ?? '')
+      if (/^[\w.-]{1,64}$/.test(name)) task.steps = [...task.steps.slice(-11), name]
+    }
+    if (event.type === 'tool/result') {
+      // Extract aggregate test counts only. Command lines, logs, reasoning and
+      // environmental details never go to the review device.
+      const content = event.data?.message?.content
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block?.type !== 'text' || typeof block.text !== 'string') continue
+        for (const line of block.text.slice(-4096).split('\n')) {
+          const match = /^(?:# (tests|pass|fail|skipped) (\d{1,7})|((?:\d{1,7} (?:passed|failed|skipped|errors?)(?:, )?)+)(?: in [\d.]+s)?)$/.exec(line.trim())
+          if (match) task.tests = [...task.tests.slice(-7), match[3] || match[1] + ' ' + match[2]]
+        }
+      }
+    }
+    if (event.type === 'turn/end') {
+      active.delete(id)
+      task.status = ['aborted', 'error', 'failed'].includes(event.data?.reason?.kind) ? 'stopped' : 'ended'
+      task.pending = task.pending.then(async () => {
+        if (valid(task)) task.diff = await finishDiff(rt, task)
+      }).catch(() => {})
+    }
+  }
+
+  function answer(session, body) {
+    if (!active.has(session)) return false
+    const task = active.get(session)
+    if (!valid(task)) return true
+    task.pending = task.pending.then(async () => {
+      if (!valid(task)) return
+      const { text, added } = await collectFiles(rt, task, body.slice(0, 96000))
+      task.text = (task.text + '\n' + text).trim().slice(-32000)
+      const hint = added ? '\n\n' + files(task) + '\n' + say('回复「文件 1」取第一个文件。', 'Send /file 1 for the first file.') : ''
+      queue(task, { text: text + hint + link(task) })
+    }).catch(() => queue(task, { text: reviewText(rt, body) }))
+    return true
+  }
+
+  async function handle(conn, msg, body) {
+    const match = command.exec(body)
+    if (!match || conn.platform !== 'wecom') return false
+    const op = match[1]?.toLowerCase() ?? aliases[match[3]]
+    const number = match[2] ?? match[4]
+    const reply = text => enqueue(conn, msg.chat.key, { chat: msg.chat, text })
+    if (op === 'help') {
+      reply(say('单聊可发「进度」「验收」「改动」「文件」「文件 1」。发 /stop 停止当前工作。请让 Bot 用 Markdown 链接列出交付物。', 'In a direct chat use /status, /review, /diff, /files, /file 1 or /stop. Ask the Bot for Markdown links to deliverables.'))
+      return true
+    }
+    const task = latest(conn, msg)
+    if (!task) {
+      reply(say('暂无可查看的单聊任务。请先在已配对的单聊里发起任务。', 'Start a task in a paired direct chat first.'))
+      return true
+    }
+    await task.pending
+    if (op === 'file' || op === 'files') {
+      if (number) deliver(task, Number(number) - 1)
+      else queue(task, { text: files(task) || say('暂无可取的交付物。', 'No deliverables yet.') })
+    } else if (op === 'diff') {
+      const diff = task.diff
+      const note = diff ? say('已跟踪的代码改动，跳过 ', 'Tracked code changes. Skipped ') + diff.skipped + '\n' + diff.paths.join('\n') : ''
+      const patch = diff?.patch ? '\n' + diff.patch.slice(0, 6000) + (diff.patch.length > 6000 || diff.truncated ? '\n…' : '') : ''
+      queue(task, { text: (note + patch || say('本轮尚无可查看的仓库改动。', 'No repository diff available for this turn.')) + link(task) })
+    } else {
+      const result = op === 'review' ? '\n' + task.tests.join(' · ') + '\n' + task.text.slice(-4000) + '\n' + files(task) : ''
+      queue(task, { text: label(task) + ' · ' + task.title + '\n' + task.steps.slice(-4).join(' → ') + result + link(task) })
+    }
+    return true
+  }
+
+  const summary = t => ({ id: t.id, at: t.at, status: t.status, title: t.title, bot: rt.botOf(t.target.botId).name, count: t.files.length })
+  async function request(params = {}) {
+    sweep()
+    if (params.op === 'list') return [...tasks.values()].reverse().map(summary)
+    const task = tasks.get(params.id)
+    if (!valid(task)) throw unavailable()
+    if (params.op === 'get') return {
+      ...summary(task), steps: task.steps, tests: task.tests, text: task.text, diff: task.diff,
+      files: task.files.map(({ name, size }) => ({ name, size })), current: canContinue(task),
+    }
+    if (params.op === 'file') {
+      const { offset, index } = params
+      const size = 256 * 1024
+      if (!Number.isSafeInteger(index) || !task.files[index] || !Number.isSafeInteger(offset) || offset < 0 || offset % size || offset >= task.files[index].size) throw unavailable()
+      // One bounded snapshot for the current download. Always revalidate on byte zero.
+      const { data } = offset && cached?.task === task && cached.index === index ? cached : await load(task, index)
+      forgetFile()
+      if (offset + size < data.length) {
+        const timer = setTimeout(forgetFile, 30000)
+        timer.unref?.()
+        cached = { task, index, data, timer }
+      }
+      return { chunk: data.subarray(offset, offset + size).toString('base64') }
+    }
+    if (!canContinue(task)) throw unavailable()
+    if (params.op === 'stop' && active.get(task.session) === task) return Boolean(await rt.stopChat(task.target.botId))
+    if (params.op === 'send' && typeof params.text === 'string' && params.text.trim() && params.text.length <= 4000) {
+      const text = params.text.trim()
+      await start(connection(task.connId), { chat: task.chat, sender: { id: task.sender }, text }, task.target, [{ type: 'text', text }])
+      return true
+    }
+    throw unavailable()
+  }
+  function accepts(conn, botId, key) {
+    const id = rt.chatOf(botId)
+    if (!owners.has(id)) return true
+    const task = owners.get(id)
+    return valid(task) && task.connId === conn.id && task.chat.key === key
+  }
+  return { event, answer, accepts, start, handle, request, remove, sweep }
+}

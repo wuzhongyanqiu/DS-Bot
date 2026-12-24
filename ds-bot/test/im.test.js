@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -35,6 +35,8 @@ const fakeAdapter = ({ buttons = true } = {}) => {
           if (next !== undefined) throw next
           return { messageId: sent.length }
         },
+        sendImage: async (chat, file) => { sent.push({ chat, image: file.name }) },
+        sendFile: async (chat, file) => { sent.push({ chat, file: file.name }) },
         edit: async (chat, messageId, body) => { edited.push({ chat, messageId, ...body }) },
         typing: async () => {},
         stop: () => { adapter.stopped = (adapter.stopped ?? 0) + 1 },
@@ -655,4 +657,85 @@ test('a platform status error is redacted of the stored secret', async (t) => {
   const status = s.rt.imStatusView()[conn.id]
   assert.equal(status.state, 'error')
   assert.ok(!status.error.includes('tok-1234'), 'the token is redacted')
+})
+test('WeCom links review, explicit file delivery and follow-ups to one paired direct request', async t => {
+  const s = await start({ platform: 'wecom' })
+  t.after(s.stop)
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'wecom-out-')))
+  t.after(() => rmSync(path, { recursive: true, force: true }))
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'One', at: 1 }, { id: 'u2', name: 'Two', at: 2 })
+  one.chats['dm-u2'] = { kind: 'direct', title: 'Two', at: 2 }
+  s.rt.state.bots.a.workDir = path
+  writeFileSync(join(path, 'result.txt'), 'report')
+  writeFileSync(join(path, 'view.png'), Buffer.from('89504e470d0a1a0a', 'hex'))
+  await s.rt.save()
+  await dm(s, 'u1', 'incomplete', { mediaFailed: true })
+  assert.equal(s.prompts.length, 0)
+  s.fake.sent.length = 0
+  await dm(s, 'u1', 'make a report')
+  assert.equal(s.prompts.length, 1)
+  const { requestId: rpcId, content } = s.prompts[0]
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId }, content })
+  s.emitEvent('a', 'tool/result', { message: { toolCallId: 'x', content: [{ type: 'text', text: 'local log line\n# pass 42\n# fail 0\nnot for preview' }] } })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '[report](result.txt) ![image](view.png) [invalid](../bad.txt)' }] } })
+  await dm(s, 'u1', '验收')
+  await s.flush()
+  assert.equal(s.fake.sent.length, 2)
+  assert.ok(s.fake.sent.every(x => x.chat.key === 'dm-u1' && !x.file && !x.image))
+  assert.match(s.fake.sent[0].text, /1\. result.txt/)
+  s.rt.state.questions.a = { id: 'review-q', question: 'Only for One?', options: [{ label: 'yes' }, { label: 'no' }] }
+  await s.rt.save()
+  await s.flush()
+  assert.deepEqual(s.fake.sent.filter(item => item.buttons).map(item => item.chat.key), ['dm-u1'])
+  delete s.rt.state.questions.a
+  await s.rt.save()
+  await dm(s, 'u2', '文件 1')
+  assert.equal(s.fake.sent.at(-1).file, undefined)
+  await dm(s, 'u1', '文件 1')
+  await dm(s, 'u1', '/file 2')
+  for (let i = 0; i < 100 && !s.fake.sent.at(-1).image; i++) await s.flush()
+  assert.equal(s.fake.sent.at(-2).file, 'result.txt')
+  assert.equal(s.fake.sent.at(-1).image, 'view.png')
+  const [task] = await s.rt.reviewRequest({ op: 'list' })
+  assert.equal(task.count, 2)
+  const detail = await s.rt.reviewRequest({ op: 'get', id: task.id })
+  assert.deepEqual(detail.tests, ['pass 42', 'fail 0'])
+  assert.ok(!JSON.stringify(detail).includes('not for preview'))
+  const { chunk } = await s.rt.reviewRequest({ op: 'file', id: task.id, index: 0, offset: 0 })
+  assert.equal(Buffer.from(chunk, 'base64').toString(), 'report')
+  writeFileSync(join(path, 'result.txt'), 'changed')
+  await assert.rejects(s.rt.reviewRequest({ op: 'file', id: task.id, index: 0, offset: 0 }))
+  assert.equal(s.prompts.length, 1)
+  await s.rt.reviewRequest({ op: 'send', id: task.id, text: 'one more change' })
+  assert.equal(s.prompts[1].sessionId, 'a')
+  await assert.rejects(s.rt.reviewRequest({ op: 'send', id: task.id, text: 'duplicate' }))
+  one.paired = []
+  await s.rt.save()
+  assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [])
+  await assert.rejects(s.rt.reviewRequest({ op: 'get', id: task.id }))
+})
+
+test('WeCom review excludes isolated Bots, group chats and unrelated turns', async t => {
+  const s = await start({ platform: 'wecom' })
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'One', at: 1 })
+  one.chats.g1 = { kind: 'group', title: 'G', target: { roomId: 'r1' }, at: 1 }
+  await gm(s, 'u1', 'group job')
+  s.rt.state.bots.a.isolation = true
+  await dm(s, 'u1', 'isolation job')
+  assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [])
+  s.rt.state.bots.a.isolation = false
+  await dm(s, 'u1', 'review this')
+  const { content, requestId: rpcId } = s.prompts.at(-1)
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId }, content })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user' }, content })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'unrelated' }] } })
+  const [task] = await s.rt.reviewRequest({ op: 'list' })
+  assert.equal((await s.rt.reviewRequest({ op: 'get', id: task.id })).text, '')
+  one.chats['dm-u1'].target = { botId: 'b' }
+  assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [])
 })

@@ -41,6 +41,21 @@ export function install(rt) {
   }
   // An empty address means the DS Bot relay; a user's own Server replaces it.
   const serverUrl = () => data.server || DEFAULT_SERVER
+  // The public relay doesn't host this review client. Never send a pairing
+  // code to an arbitrary custom relay's web page.
+  const reviewPage = () => {
+    const url = new URL(serverUrl())
+    if (url.pathname !== LINK_PATH) return
+    if (url.protocol === 'wss:' && url.hostname.endsWith('.ts.net')) return 'https://' + url.host + '/web/'
+    if (url.protocol === 'ws:' && url.hostname === '127.0.0.1') return 'http://' + url.host + '/web/'
+  }
+  const device = id => registry.list().find(entry => entry.deviceId === id)
+  const native = id => device(id)?.kind === 'phone'
+  rt.reviewUrl = id => {
+    if (!link || !data?.on || !registry.list().some(entry => entry.kind === 'browser')) return
+    const page = reviewPage()
+    if (page) return page + '#task=' + encodeURIComponent(id)
+  }
   const identity = () => {
     const keys = data.identity
     try {
@@ -59,14 +74,17 @@ export function install(rt) {
   // When the call carries `state` (the payload the phone would send `state`) and
   // it moved the team, the reply carries the new state too — one round trip
   // through the relay instead of waiting for the revision event and a read.
+  const withoutPairing = result => result?.value?.phone?.pairing
+    ? { ...result, value: { ...result.value, phone: { ...result.value.phone, pairing: null } } }
+    : result
   const callBot = async (params, signal) => {
     const endpoint = String(params?.endpoint ?? '')
     if (endpoint.startsWith('phone-')) return { ok: false, error: { code: 'bot/refused', message: 'Phones are paired and removed on the computer', details: {} } }
     const wanted = params?.state !== null && typeof params?.state === 'object' && !Array.isArray(params.state) ? params.state : undefined
     const before = rt.state.revision
-    const result = await serve(endpoint, params?.payload ?? null, signal)
+    const result = withoutPairing(await serve(endpoint, params?.payload ?? null, signal))
     if (wanted === undefined || result?.ok !== true || rt.state.revision === before) return result
-    const state = await serve('state', wanted, signal).then(answer => (answer?.ok === true ? answer.value : undefined), () => undefined)
+    const state = await serve('state', wanted, signal).then(answer => (answer?.ok === true ? withoutPairing(answer).value : undefined), () => undefined)
     return state === undefined ? result : { ...result, state }
   }
 
@@ -93,13 +111,20 @@ export function install(rt) {
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),
       authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
-      handle: (method, params, request) => method === 'bot' ? callBot(params, request.signal) : Promise.reject(Object.assign(new Error(`Unknown method ${method}`), { code: 'METHOD_NOT_FOUND' })),
+      handle: async (method, params, request) => {
+        const entry = device(request.deviceId)
+        if (entry?.kind === 'phone' && method === 'bot') return callBot(params, request.signal)
+        if (entry?.kind === 'browser' && method === 'review' && reviewPage() && data.on && !request.signal.aborted) {
+          try { return await rt.reviewRequest(params) } catch { /* Do not leak local error details. */ }
+        }
+        throw Object.assign(new Error('Request refused'), { code: 'METHOD_NOT_FOUND' })
+      },
       // Feed events ride the link instead of SSE, but only while a phone is
       // actually ready to hear them — no tunnel, no feed work on the host.
       onReadyCount: count => {
         if (count > 0 && feedUntap === null) {
           const running = link
-          feedUntap = rt.feedTap((event, data) => running.emit(event, data))
+          feedUntap = rt.feedTap((event, data) => running.emit(event, data, undefined, native))
         } else if (count === 0 && feedUntap !== null) {
           feedUntap()
           feedUntap = null
@@ -139,6 +164,10 @@ export function install(rt) {
           registry?.closePairing()
         }
         if (body.on !== undefined) data.on = body.on === true
+        if (!data.on) {
+          registry.closePairing()
+          pairing = null
+        }
         identity()
         write()
         break
@@ -146,8 +175,13 @@ export function install(rt) {
       case 'phone-pair': {
         reconcile()
         if (link === null) throw invalid(blocked ?? 'Turn on phone access first')
-        const { code, expiresAt } = registry.openPairing()
+        const { code, browserCode, expiresAt } = registry.openPairing()
         pairing = { uri: pairingUri({ server: serverUrl(), hostDeviceId: data.identity.deviceId, hostKey: data.identity.publicKey, code, name: hostname() }), expiresAt }
+        const page = reviewPage()
+        if (page) {
+          const uri = pairingUri({ device: 'browser', server: serverUrl(), hostDeviceId: data.identity.deviceId, hostKey: data.identity.publicKey, code: browserCode, name: hostname() })
+          pairing.browserUri = page + '#pair=' + encodeURIComponent(uri)
+        }
         break
       }
       case 'phone-pair-cancel':

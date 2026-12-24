@@ -72,6 +72,12 @@ export function PhonePage({ roster, actions, Section, Row }) {
     h(Section, { title: t('Phone app') },
       h(Row, { label: t('Android beta') },
         h('a', { className: 'bt-soft bt-soft-sm', href: APP_DOWNLOAD, target: '_blank', rel: 'noopener noreferrer' }, t('Download')))),
+    phone.pairing?.browserUri ? h(Section, { title: t('iPhone review in Safari') },
+      h('div', { className: 'bt-phone-pair' },
+        h(QrCode, { text: phone.pairing.browserUri }),
+        h('div', { className: 'bt-phone-pair-copy' },
+          h('span', null, t('Scan in Camera and open in Safari. Only use your own private server.')),
+          h('span', { className: 'bt-set-hint' }, t('This browser can review WeCom tasks, get files, follow up and stop work.'))))) : null,
     h(Section, { title: t('Pair a phone') }, phone.pairing
       ? h('div', { className: 'bt-phone-pair' },
         h(QrCode, { text: phone.pairing.uri }),

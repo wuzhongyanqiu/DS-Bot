@@ -178,6 +178,9 @@ var JA = {
   "Phone access": "スマートフォンからのアクセス",
   "Phone app": "スマートフォンアプリ",
   "Phones": "スマートフォン",
+  "iPhone review in Safari": "Safari で iPhone から確認",
+  "Scan in Camera and open in Safari. Only use your own private server.": "自分専用のサーバーだけを使い、カメラで読み取って Safari で開いてください。",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "このブラウザでは WeCom のタスクの確認、ファイルの取得、追加の指示、作業の停止ができます。",
   "Scan this code with the DS Bot app on your phone.": "スマートフォンの DS Bot アプリでこのコードをスキャンしてください。",
   "Server": "サーバー",
   "Show a QR code": "QR コードを表示",
@@ -2493,6 +2496,9 @@ var KO = {
   "Phone access": "휴대폰 접근",
   "Phone app": "휴대폰 앱",
   "Phones": "휴대폰",
+  "iPhone review in Safari": "iPhone Safari에서 검토",
+  "Scan in Camera and open in Safari. Only use your own private server.": "개인 서버에서만 사용하세요. 카메라로 스캔하고 Safari에서 여세요.",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "이 브라우저에서 WeCom 작업을 검토하고 파일을 받거나 추가 요청을 보내고 작업을 중지할 수 있습니다.",
   "Scan this code with the DS Bot app on your phone.": "휴대폰의 DS Bot 앱으로 이 코드를 스캔하세요.",
   "Server": "서버",
   "Show a QR code": "QR 코드 표시",
@@ -4853,6 +4859,9 @@ var ES = {
   "Phone access": "Acceso desde el teléfono",
   "Phone app": "App para el teléfono",
   "Phones": "Teléfonos",
+  "iPhone review in Safari": "Revisión en Safari para iPhone",
+  "Scan in Camera and open in Safari. Only use your own private server.": "Escanea con la cámara y abre en Safari. Usa solo tu propio servidor privado.",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "Este navegador permite revisar tareas de WeCom, obtener archivos, enviar indicaciones y detener el trabajo.",
   "Scan this code with the DS Bot app on your phone.": "Escanea este código con la app DS Bot de tu teléfono.",
   "Server": "Servidor",
   "Show a QR code": "Mostrar un código QR",
@@ -7213,6 +7222,9 @@ var FR = {
   "Phone access": "Accès depuis le téléphone",
   "Phone app": "App mobile",
   "Phones": "Téléphones",
+  "iPhone review in Safari": "Vérification sur iPhone dans Safari",
+  "Scan in Camera and open in Safari. Only use your own private server.": "Scannez avec l’appareil photo et ouvrez dans Safari. Utilisez uniquement votre propre serveur privé.",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "Ce navigateur peut consulter les tâches WeCom, récupérer des fichiers, envoyer des instructions et arrêter le travail.",
   "Scan this code with the DS Bot app on your phone.": "Scannez ce code avec l’app DS Bot sur votre téléphone.",
   "Server": "Serveur",
   "Show a QR code": "Afficher un code QR",
@@ -9528,6 +9540,9 @@ var DE = {
   "Phone access": "Telefonzugriff",
   "Phone app": "Telefon-App",
   "Phones": "Telefone",
+  "iPhone review in Safari": "Prüfung auf dem iPhone in Safari",
+  "Scan in Camera and open in Safari. Only use your own private server.": "Mit der Kamera scannen und in Safari öffnen. Nur den eigenen privaten Server verwenden.",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "Dieser Browser kann WeCom-Aufgaben prüfen, Dateien abrufen, weitere Anweisungen senden und die Arbeit stoppen.",
   "Scan this code with the DS Bot app on your phone.": "Scanne diesen Code mit der DS Bot-App auf deinem Telefon.",
   "Server": "Server",
   "Show a QR code": "QR-Code anzeigen",
@@ -12620,6 +12635,9 @@ var ZH = {
   Server: "服务器",
   "The Relay Server that passes encrypted messages between your phone and this computer. It cannot read them.": "在手机和这台电脑之间转发加密消息的中转服务器。它读不到消息内容。",
   "Pair a phone": "配对手机",
+  "iPhone review in Safari": "iPhone 验收 · Safari",
+  "Scan in Camera and open in Safari. Only use your own private server.": "用相机扫码，在 Safari 打开。请只使用自己的私有服务器。",
+  "This browser can review WeCom tasks, get files, follow up and stop work.": "这个浏览器可以查看企微单聊任务、取文件、继续提要求和停止工作。",
   "Scan this code with the DS Bot app on your phone.": "用手机上的 DS Bot App 扫这个码。",
   "The code works once. It stops working in {count} min.": "这个码只能用一次，{count} 分钟后失效。",
   "Show a QR code": "显示二维码",
@@ -33066,6 +33084,21 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
         (0, import_react42.createElement)("a", { className: "bt-soft bt-soft-sm", href: APP_DOWNLOAD, target: "_blank", rel: "noopener noreferrer" }, t("Download"))
       )
     ),
+    phone.pairing?.browserUri ? (0, import_react42.createElement)(
+      Section2,
+      { title: t("iPhone review in Safari") },
+      (0, import_react42.createElement)(
+        "div",
+        { className: "bt-phone-pair" },
+        (0, import_react42.createElement)(QrCode, { text: phone.pairing.browserUri }),
+        (0, import_react42.createElement)(
+          "div",
+          { className: "bt-phone-pair-copy" },
+          (0, import_react42.createElement)("span", null, t("Scan in Camera and open in Safari. Only use your own private server.")),
+          (0, import_react42.createElement)("span", { className: "bt-set-hint" }, t("This browser can review WeCom tasks, get files, follow up and stop work."))
+        )
+      )
+    ) : null,
     (0, import_react42.createElement)(Section2, { title: t("Pair a phone") }, phone.pairing ? (0, import_react42.createElement)(
       "div",
       { className: "bt-phone-pair" },

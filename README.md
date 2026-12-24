@@ -109,6 +109,8 @@ In Settings → IM, you can link a bot or group chat to WeChat, Feishu, DingTalk
 
 Messages only flow while your computer is awake and DS Bot is running. WeChat only supports private chat with the QR-paired account, not group chats; WeChat and QQ only allow replies within a platform time window after you send a message, and sending another message resumes it. WeChat, QQ and DingTalk do not have card buttons, so reply with the option number instead; for security, secret cards cannot be filled in from chat apps.
 
+In a paired WeCom direct chat, use /status, /review, /files, /file 1 or /diff for the latest task. Ask the Bot to link its deliverables in Markdown. The optional private Safari page lets you review files, follow up or stop work. See the [iPhone setup and data boundaries](docs/plans/2026-12-24-wecom-review.md) (Chinese).
+
 ### Connectors and capabilities
 
 In Settings → Connectors, you can sign in to GitHub, Gmail, QQ Mail, 163 and other mailboxes, and remote MCP servers, or import existing configs from Claude Desktop, Cursor and VS Code. Credentials stay in DS Bot's secrets so bots never see the raw values, and emails written by a bot wait for your confirmation by default.

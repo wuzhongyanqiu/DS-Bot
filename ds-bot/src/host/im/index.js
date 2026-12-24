@@ -9,6 +9,7 @@ import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { visibleText } from '../text.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
+import { createReviews } from './reviews.js'
 import { adapters } from './platforms/index.js'
 
 const RECONCILE_MS = 15_000
@@ -44,6 +45,7 @@ export function install(rt) {
         stopped: 'Stopped.',
         idle: 'Nothing is running.',
         stale: 'This card was already answered.',
+        incomplete: 'An attachment could not be read. No task started. Please resend a smaller file or image.',
         noFile: 'This file cannot be sent here; send it on the computer.',
         greeting: `Hello, I am ${values.name}.`,
         question: `${values.bot} asks: `,
@@ -64,6 +66,7 @@ export function install(rt) {
         stopped: '已停下。',
         idle: '现在没有在做的活。',
         stale: '这张卡已经答过了。',
+        incomplete: '有附件读取失败，整条任务尚未提交。请检查附件或缩小后重发。',
         noFile: '这个文件发不过去，请在电脑上发。',
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 问你：`,
@@ -84,6 +87,7 @@ export function install(rt) {
         stopped: '已停下。',
         idle: '現在沒有在做的活。',
         stale: '這張卡已經答過了。',
+        incomplete: '有附件讀取失敗，整條任務尚未提交。請檢查附件或縮小後重傳。',
         noFile: '這個檔案傳不過去，請在電腦上傳。',
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 問你：`,
@@ -104,6 +108,7 @@ export function install(rt) {
         stopped: '停止しました。',
         idle: '実行中のタスクはありません。',
         stale: 'このカードは回答済みです。',
+        incomplete: '添付ファイルを読み取れませんでした。タスクは開始されていません。ファイルを確認して再送してください。',
         noFile: 'このファイルはここでは送信できません。PC から送信してください。',
         greeting: `こんにちは、${values.name} です。`,
         question: `${values.bot} からの質問：`,
@@ -124,6 +129,7 @@ export function install(rt) {
         stopped: '중지되었습니다.',
         idle: '진행 중인 작업이 없습니다.',
         stale: '이미 응답한 카드입니다.',
+        incomplete: '첨부 파일을 읽을 수 없어 작업을 시작하지 않았습니다. 파일을 확인한 후 다시 보내 주세요.',
         noFile: '이 파일은 여기서 보낼 수 없습니다. 컴퓨터에서 보내 주세요.',
         greeting: `안녕하세요, ${values.name}입니다.`,
         question: `${values.bot}의 질문: `,
@@ -144,6 +150,7 @@ export function install(rt) {
         stopped: 'Detenido.',
         idle: 'No hay nada en curso.',
         stale: 'Esta tarjeta ya fue respondida.',
+        incomplete: 'No se pudo leer un adjunto. La tarea no se ha iniciado. Revisa el archivo y vuelve a enviarlo.',
         noFile: 'Este archivo no se puede enviar por aquí; envíalo desde el ordenador.',
         greeting: `Hola, soy ${values.name}.`,
         question: `${values.bot} pregunta: `,
@@ -164,6 +171,7 @@ export function install(rt) {
         stopped: 'Arrêté.',
         idle: 'Rien n’est en cours.',
         stale: 'Cette carte a déjà reçu une réponse.',
+        incomplete: 'Une pièce jointe est illisible. La tâche n’a pas démarré. Vérifiez le fichier et renvoyez-le.',
         noFile: 'Ce fichier ne peut pas être envoyé ici ; envoyez-le depuis l’ordinateur.',
         greeting: `Bonjour, je suis ${values.name}.`,
         question: `${values.bot} demande : `,
@@ -184,6 +192,7 @@ export function install(rt) {
         stopped: 'Gestoppt.',
         idle: 'Aktuell läuft nichts.',
         stale: 'Diese Karte wurde bereits beantwortet.',
+        incomplete: 'Ein Anhang konnte nicht gelesen werden. Die Aufgabe wurde nicht gestartet. Bitte prüfe die Datei und sende sie erneut.',
         noFile: 'Diese Datei kann hier nicht gesendet werden; sende sie am Computer.',
         greeting: `Hallo, ich bin ${values.name}.`,
         question: `${values.bot} fragt: `,
@@ -330,8 +339,8 @@ export function install(rt) {
     return out
   }
   // Chats of this connection that listen to a Bot's own chat or a group.
-  const listeners = (conn, match) => targetsOf(conn).filter(({ target }) => {
-    if (match.botId !== undefined) return target?.botId === match.botId && rt.botOf(target.botId) !== undefined
+  const listeners = (conn, match) => targetsOf(conn).filter(({ target, chatKey }) => {
+    if (match.botId !== undefined) return target?.botId === match.botId && rt.botOf(target.botId) !== undefined && (!match.card || reviews.accepts(conn, match.botId, chatKey))
     if (match.roomId !== undefined) return target?.roomId === match.roomId && rt.roomOf(target.roomId) !== undefined
     return false
   })
@@ -358,11 +367,26 @@ export function install(rt) {
     if (runner?.handle === undefined || queue === undefined) return
     while (queue.jobs.length > 0) {
       const job = queue.jobs[0]
+      if (job.valid?.() === false) {
+        queue.jobs.shift()
+        continue
+      }
       try {
+        if (job.attachment) {
+          const file = await job.attachment()
+          if (job.valid()) await runner.handle[file.image ? 'sendImage' : 'sendFile']({ ...job.chat, valid: job.valid }, file)
+          queue.jobs.shift()
+          continue
+        }
         const sent = await runner.handle.send(job.chat, job)
         job.after?.(sent)
         queue.jobs.shift()
       } catch (error) {
+        if (job.attachment) {
+          job.failed?.(error?.unknown === true)
+          queue.jobs.shift()
+          continue
+        }
         const how = failClass(error)
         if (how === 'retry') {
           const wait = Number(error?.retryAfter) > 0 ? error.retryAfter * 1000 : RETRY_MS
@@ -467,11 +491,14 @@ export function install(rt) {
     return undefined
   }
 
+  const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey })
+  rt.reviewRequest = reviews.request
+
   const onMessage = (conn) => async (msg) => {
     const body = visibleText(msg.text)
     const hasMedia = (msg.images?.length ?? 0) > 0 || (msg.files?.length ?? 0) > 0
     if (msg.chat.kind === 'group' && !msg.mentioned) return
-    if (body === '' && !hasMedia) return
+    if (body === '' && !hasMedia && !msg.mediaFailed) return
     if (!paired(conn, msg.sender.id)) {
       if (!requested(conn, msg)) return
       await rt.save()
@@ -485,6 +512,11 @@ export function install(rt) {
     }
     const chat = conn.chats[msg.chat.key]
     const target = resolveTarget(conn, chat)
+    if (msg.mediaFailed) {
+      await sendText(conn, msg.chat, text('incomplete'))
+      return
+    }
+    if (!hasMedia && await reviews.handle(conn, msg, body)) return
     if (/^\/start(?:@\S+)?\s*$/.test(body)) {
       const name = target === undefined ? undefined : targetName(conn, target)
       await sendText(conn, msg.chat, name === undefined ? text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound') : text('greeting', { name }))
@@ -533,10 +565,12 @@ export function install(rt) {
         const receiptId = await env.uploadFile(rt.botOf(sessionId) ? rt.chatOf(sessionId) : sessionId, file)
         content.push({ type: 'file', receiptId })
       } catch {
-        await sendText(conn, msg.chat, text('noFile'))
+        await sendText(conn, msg.chat, text(conn.platform === 'wecom' ? 'incomplete' : 'noFile'))
+        if (conn.platform === 'wecom') return
       }
     }
     if (content.length === 0) return
+    if (await reviews.start(conn, msg, target, content)) return
     await rt.sendUser({ sessionId, content, requestId: `im:${conn.platform}:${randomUUID()}` })
   }
 
@@ -604,7 +638,7 @@ export function install(rt) {
         const bot = rt.botOf(botId)
         if (bot === undefined) continue
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
-        await sendCard(conn, cardKey, listeners(conn, { botId }), cardText.question(bot.name, question), buttons)
+        await sendCard(conn, cardKey, listeners(conn, { botId, card: true }), cardText.question(bot.name, question), buttons)
       }
       // Secret requests: text only — the key is typed on the computer or phone.
       for (const [botId, list] of Object.entries(state.secretRequests ?? {})) {
@@ -613,7 +647,7 @@ export function install(rt) {
         for (const request of list) {
           const cardKey = `s:${request.id}`
           if (request.status !== 'pending' || data.cards[cardKey] !== undefined) continue
-          await sendCard(conn, cardKey, listeners(conn, { botId }), text('secretAsk', { bot: bot.name, name: request.name }))
+          await sendCard(conn, cardKey, listeners(conn, { botId, card: true }), text('secretAsk', { bot: bot.name, name: request.name }))
         }
       }
       // Views awaiting a reply: text form only.
@@ -624,7 +658,7 @@ export function install(rt) {
         const bot = rt.botOf(botId)
         if (bot === undefined) continue
         const form = viewCardText({ title: view.title, view: view.view })
-        await sendCard(conn, cardKey, listeners(conn, { botId }), `${text('viewShow', { bot: bot.name })}${form !== '' ? `\n${form}` : view.title ? `\n${view.title}` : ''}`)
+        await sendCard(conn, cardKey, listeners(conn, { botId, card: true }), `${text('viewShow', { bot: bot.name })}${form !== '' ? `\n${form}` : view.title ? `\n${view.title}` : ''}`)
       }
     }
   }
@@ -757,6 +791,7 @@ export function install(rt) {
     }
   }
   const stop = async (id) => {
+    reviews.remove(id)
     const runner = runners.get(id)
     runners.delete(id)
     if (runner?.typing !== undefined) clearInterval(runner.typing)
@@ -1031,6 +1066,7 @@ export function install(rt) {
 
   // ----------------------------------------------------------------- outbound
   ctx.on('session/event', (session, event) => {
+    reviews.event(session, event)
     const botId = rt.chatOwners.get(session.id)
     if (botId === undefined) {
       imVia.delete(session.id)
@@ -1043,6 +1079,7 @@ export function install(rt) {
     for (const item of rt.displayItems(session.id, [event])) {
       if (item.kind !== 'bot' && item.kind !== 'view') continue
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
+      if (reviews.answer(session.id, body)) continue
       for (const conn of Object.values(connections())) {
         if (!runners.has(conn.id)) continue
         for (const { chatKey, chat } of listeners(conn, { botId })) sendTo(conn, chatKey, { key: chatKey, kind: chat.kind, title: chat.title }, body)
@@ -1066,7 +1103,7 @@ export function install(rt) {
           const runner = runners.get(conn.id)
           if (runner === undefined) continue
           const bot = rt.botOf(data.botId)
-          const targets = data.roomId !== undefined ? listeners(conn, { roomId: data.roomId }) : listeners(conn, { botId: data.botId })
+          const targets = data.roomId !== undefined ? listeners(conn, { roomId: data.roomId }) : listeners(conn, { botId: data.botId, card: true })
           const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.approval(data.id) : undefined
           await sendCard(conn, `a:${data.id}`, targets, cardText.approval(bot?.name ?? '?', data), buttons)
         }
@@ -1082,6 +1119,7 @@ export function install(rt) {
   })
 
   rt.onSaved(() => {
+    reviews.sweep()
     void diffCards().then(settleGone).catch(() => {})
     void sync().catch(() => {})
   })

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>DS Bot · 企微验收</title>
+  <link rel="stylesheet" href="./style.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <main>
+    <header><b>DS <span>Bot</span></b><small id="network" role="status">正在连接</small></header>
+    <div id="problem" role="alert" hidden></div>
+    <section id="home">
+      <div class="row"><h1>企微任务</h1><button id="refresh">刷新</button></div>
+      <div id="list"></div>
+    </section>
+    <section id="detail" hidden>
+      <div class="row"><button id="back">‹ 全部任务</button><small id="status"></small></div>
+      <h1 id="title"></h1><p id="meta"></p>
+      <nav><button data-view="result">结果</button><button data-view="changes">改动</button><button data-view="files">交付物</button></nav>
+      <section id="result" class="panel"><p id="steps"></p><p id="tests"></p><div id="answer"></div></section>
+      <section id="changes" class="panel" hidden><p id="explain"></p><pre id="patch"></pre></section>
+      <section id="files" hidden><div id="items"></div><div id="preview"></div></section>
+      <form id="reply">
+        <label for="message">继续这段对话</label>
+        <textarea id="message" rows="3" maxlength="4000" placeholder="告诉 Bot 还要改什么…" required></textarea>
+        <div class="row"><button id="stop" type="button">停止工作</button><button class="primary" type="submit">发给 Bot</button></div>
+      </form>
+      <p id="previous" hidden>这段对话已有更新，请到最新任务继续。</p>
+    </section>
+    <footer><span>只显示近 24 小时的单聊任务</span><button id="forget">清除此设备</button></footer>
+  </main>
+</body>
+</html>
