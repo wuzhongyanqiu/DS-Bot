@@ -5,10 +5,11 @@
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash } from 'node:crypto'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
-import { textOf } from '../text.js'
+import { textOf, visibleText } from '../text.js'
 import { STEER_CUT } from '../constants.js'
 import { engineOf, cliMode } from './engines.js'
 import { LoopbackMcp } from './mcp.js'
+import { blocksText, compactBlocks, hasLiveImage, hydrateImageBlock, materializeMessageBlocks } from './images.js'
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 // The replay window when a CLI session is new or its resume failed.
@@ -345,12 +346,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       live.pending.delete(message.toolCallId)
       pending.resolve({ text: textOf(message.content) || (message.isError ? 'the call failed' : ''), isError: message.isError === true })
     }
-    // The loop's runtime-context user messages are context, not input: they
-    // fold into the next prompt or steer, never start a prompt on their own.
+    // The loop's runtime-context, time-context and snapshot user messages are
+    // passive context, not input: they fold into the next real prompt or steer,
+    // never start a prompt on their own and never resolve a pending card call.
+    const isContextOnly = message => message?.role === 'user'
+      && (message.source?.kind === 'runtime-context'
+        || message.source?.kind === 'time-context'
+        || message.source?.kind === 'ds-bot-time-context'
+        || message.source?.kind === 'system-reminder'
+        || message.source?.form === 'snapshot')
     const contextText = delta
-      .filter(message => message.role === 'user' && message.source?.kind === 'runtime-context')
-      .map(message => textOf(message.content)).filter(text => text !== '').join('\n')
-    const users = delta.filter(message => message.role === 'user' && message.source?.kind !== 'runtime-context')
+      .filter(isContextOnly)
+      .map(message => textOf(message.content)).filter(text => visibleText(text) !== '').join('\n')
+    const hasMessageInput = message => visibleText(textOf(message.content)) !== '' || hasLiveImage(message.content)
+    const users = delta.filter(message => message.role === 'user' && !isContextOnly(message) && hasMessageInput(message))
     // The first open bridged call that is not an approval may take the user's
     // next message as its answer; the rest of the input is new.
     const openCall = [...live.pending.entries()].find(([, entry]) => entry.name !== APPROVE_TOOL)
@@ -360,7 +369,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (!answered && openCall !== undefined) {
         const [id, pending] = openCall
         live.pending.delete(id)
-        pending.resolve({ text: textOf(message.content) })
+        pending.resolve({ text: textOf(message.content) || '[Image attached]' })
         answered = true
       } else {
         remaining.push(message)
@@ -455,8 +464,40 @@ export class LocalAgentAdapter extends LlmAdapter {
       yield abortedTurn()
       return
     }
-    let promptText = replay ? renderReplay(messages, system)
-      : [contextText, ...remaining.map(message => textOf(message.content))].filter(text => text !== '').join('\n\n')
+    const hasActionableReplay = !replay || messages.some(message => message.role !== 'system'
+      && !isContextOnly(message)
+      && (message.role !== 'user' || hasMessageInput(message)))
+    const imageOpts = { signal: options.signal, ...(this.deps.maxImageBytes !== undefined ? { maxBytes: this.deps.maxImageBytes } : {}) }
+    let promptBlocks = []
+    if (replay) {
+      if (hasActionableReplay) {
+        const replayText = renderReplay(messages, system)
+        const replayImages = await collectReplayImages(messages, this.deps.readImage, imageOpts)
+        promptBlocks = compactBlocks([
+          ...(replayText !== '' ? [{ type: 'text', text: replayText }] : []),
+          ...replayImages,
+        ])
+      }
+    } else {
+      const userBlocks = []
+      for (const message of remaining) {
+        userBlocks.push(...await materializeMessageBlocks(message.content, this.deps.readImage, imageOpts))
+      }
+      if (userBlocks.length > 0) {
+        const parked = live.pendingContext ?? ''
+        live.pendingContext = ''
+        const prefix = [parked, contextText].filter(text => visibleText(text) !== '').join('\n\n')
+        promptBlocks = compactBlocks([
+          ...(prefix !== '' ? [{ type: 'text', text: prefix }] : []),
+          ...userBlocks,
+        ])
+      } else if (contextText !== '') {
+        // Park metadata-only context until the next real prompt instead of
+        // starting or queueing a standalone metadata turn.
+        const combined = [live.pendingContext ?? '', contextText].filter(Boolean).join('\n')
+        live.pendingContext = combined.length > 8 * 1024 ? combined.slice(-8 * 1024) : combined
+      }
+    }
     let sentInstructions = live.spec.kind !== 'acp' && freshCli && instructions !== undefined
     // A new CLI session gets its instructions in the open args or the replay;
     // the "updated" line is only for a session that saw older ones.
@@ -465,19 +506,19 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.spec.kind === 'codex') {
         await live.engine.instruct?.(live.engineSession, updated)
         sentInstructions = true
-      } else if (promptText !== '' || live.spec.kind === 'acp' || live.spec.kind === 'claude') {
-        promptText = `${updated}\n\n${promptText}`
+      } else if (promptBlocks.length > 0 || live.spec.kind === 'acp' || live.spec.kind === 'claude') {
+        promptBlocks = compactBlocks([{ type: 'text', text: updated }, ...promptBlocks])
         sentInstructions = true
       }
     }
-    if (promptText !== '') {
+    if (promptBlocks.length > 0) {
       const userPriority = this.deps.prioritizeUser?.(sessionId) && remaining.some(message => message.source?.kind === 'user')
-      this.sendInput(live, promptText, options.signal, options.reasoningEffort, userPriority)
+      this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, userPriority)
       if (sentInstructions) live.promptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (freshCli || sentInstructions)) live.promptHash = promptHash
     }
-    if (live.spec.kind === 'acp' && freshCli && promptText === '' && instructions !== undefined) {
+    if (live.spec.kind === 'acp' && freshCli && promptBlocks.length === 0 && instructions !== undefined && hasActionableReplay) {
       this.sendInput(live, `Follow these instructions from the user's team for everything you do here. They sit on top of your own; when they conflict, these win.\n\n${instructions}`, options.signal, options.reasoningEffort)
       live.promptHash = promptHash
     }
@@ -523,17 +564,19 @@ export class LocalAgentAdapter extends LlmAdapter {
   // ends, inside the same stream). The prompt request itself stays open for
   // the whole turn (ACP session/prompt ends when the agent's turn does), so it
   // is sent but not awaited; a send failure lands in the queue as an error.
-  sendInput(live, text, signal, effort, userPriority = false) {
+  sendInput(live, input, signal, effort, userPriority = false) {
+    const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
+    const text = typeof input === 'string' ? input : blocksText(blocks)
     if (live.state !== 'idle') {
       if (live.spec.kind === 'acp') {
-        const input = { text, effort, userPriority }
+        const queued = { text, blocks, effort, userPriority }
         const background = userPriority ? live.queue.findIndex(entry => !entry.userPriority) : -1
-        if (background < 0) live.queue.push(input)
-        else live.queue.splice(background, 0, input)
+        if (background < 0) live.queue.push(queued)
+        else live.queue.splice(background, 0, queued)
         return
       }
       try {
-        Promise.resolve(live.engine.steer?.(live.engineSession, text))
+        Promise.resolve(live.engine.steer?.(live.engineSession, blocks))
           .catch(error => live.push({ type: 'error', error }))
       } catch (error) {
         live.push({ type: 'error', error })
@@ -542,7 +585,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     live.state = 'running'
     try {
-      Promise.resolve(live.engine.prompt(live.engineSession, [{ type: 'text', text }], { signal, effort }))
+      Promise.resolve(live.engine.prompt(live.engineSession, blocks, { signal, effort }))
         .catch(error => live.push({ type: 'error', error }))
     } catch (error) {
       live.push({ type: 'error', error })
@@ -656,7 +699,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           if (!live.dead && live.engineSession !== undefined) {
             const next = live.queue.shift()
             if (next !== undefined) {
-              this.sendInput(live, next.text, options.signal, next.effort)
+              this.sendInput(live, next.blocks ?? next.text, options.signal, next.effort)
               break
             }
           }
@@ -708,6 +751,34 @@ function presetAnswer(preset, event) {
   return undefined
 }
 
+// Collect live image blocks from the current turn (all user/tool messages after
+// the last assistant message) so a fresh or replayed CLI session still receives
+// images attached on turn 1 even when runtime/time context messages follow them.
+async function collectReplayImages(messages, readImage, options) {
+  const body = (messages ?? []).filter(message => message.role !== 'system')
+  let from = 0
+  for (let at = body.length - 1; at >= 0; at -= 1) {
+    if (body[at].role === 'assistant') { from = at + 1; break }
+  }
+  const images = []
+  for (const message of body.slice(from)) {
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (block?.type === 'image' && block.offloaded !== true) {
+        images.push(await hydrateImageBlock(block, readImage, options))
+      }
+    }
+  }
+  return images
+}
+
+function replayMessageText(content) {
+  const text = textOf(content)
+  const imageNotes = (Array.isArray(content) ? content : [])
+    .filter(block => block?.type === 'image')
+    .map(block => (block.name ?? block.attachment?.name ? `[Image: ${block.name ?? block.attachment.name}]` : '[Image]'))
+  return [text, ...imageNotes].filter(Boolean).join('\n')
+}
+
 // The replay a fresh CLI session stands up on: the system prompt, then the
 // recent messages rendered as text, newest first, always with the latest input
 // and the handoff a new part opens with, both word for word.
@@ -719,7 +790,7 @@ function renderReplay(messages, system) {
   let full = false
   for (const message of [...body].reverse()) {
     const whole = message === latest || message.source?.handoff === true
-    const text = textOf(message.content)
+    const text = replayMessageText(message.content)
     const line = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}: ${whole ? text : text.slice(0, 2_000)}`
     if (whole) { picked.unshift(line); used += line.length; continue }
     full ||= picked.length >= REPLAY_MESSAGES || used + line.length > REPLAY_BYTES

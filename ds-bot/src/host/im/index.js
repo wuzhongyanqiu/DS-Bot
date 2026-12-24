@@ -7,6 +7,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
+import { visibleText } from '../text.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { adapters } from './platforms/index.js'
 
@@ -467,20 +468,21 @@ export function install(rt) {
   }
 
   const onMessage = (conn) => async (msg) => {
+    const body = visibleText(msg.text)
+    const hasMedia = (msg.images?.length ?? 0) > 0 || (msg.files?.length ?? 0) > 0
+    if (msg.chat.kind === 'group' && !msg.mentioned) return
+    if (body === '' && !hasMedia) return
     if (!paired(conn, msg.sender.id)) {
-      if (msg.chat.kind === 'group' && !msg.mentioned) return
       if (!requested(conn, msg)) return
       await rt.save()
       await sendText(conn, msg.chat, text('requested'))
       return
     }
     conn.chats ??= {}
-    if (msg.chat.kind === 'group' && !msg.mentioned) return
     if (conn.chats[msg.chat.key] === undefined) {
       conn.chats[msg.chat.key] = { kind: msg.chat.kind, title: msg.chat.title, at: Date.now() }
       await rt.save()
     }
-    const body = String(msg.text ?? '').trim()
     const chat = conn.chats[msg.chat.key]
     const target = resolveTarget(conn, chat)
     if (/^\/start(?:@\S+)?\s*$/.test(body)) {

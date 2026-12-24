@@ -92,11 +92,47 @@ export class LoopbackMcp {
         return { jsonrpc: '2.0', id, result: { protocolVersion: params?.protocolVersion ?? PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'ds-bot', version: '1' } } }
       case 'ping':
         return { jsonrpc: '2.0', id, result: {} }
-      case 'tools/list':
-        return { jsonrpc: '2.0', id, result: { tools: this.tools().map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) })) } }
+      case 'tools/list': {
+        const tools = (this.tools?.() ?? []).map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) }))
+        this.noteMount()
+        return { jsonrpc: '2.0', id, result: { tools } }
+      }
       default:
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `method not found: ${method}` } }
     }
+  }
+
+  // Record a completed MCP handshake (tools/list) so eager-MCP ACP engines can
+  // detect a silent mount failure during session/load or session/new.
+  noteMount() {
+    this.mountCount = (this.mountCount ?? 0) + 1
+    this.lastMountedAt = Date.now()
+    if (this._mountWaiters !== undefined) {
+      for (const resolve of this._mountWaiters.splice(0)) resolve(true)
+    }
+  }
+
+  waitForMount(since = 0, timeoutMs = 1_500) {
+    if ((this.mountCount ?? 0) > since) return Promise.resolve(true)
+    if (timeoutMs <= 0) return Promise.resolve(false)
+    return new Promise((resolve) => {
+      const waiters = this._mountWaiters ??= []
+      let settled = false
+      const done = (ok) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const at = waiters.indexOf(onMount)
+        if (at !== -1) waiters.splice(at, 1)
+        resolve(ok)
+      }
+      const onMount = () => {
+        if ((this.mountCount ?? 0) > since) done(true)
+      }
+      const timer = setTimeout(() => done((this.mountCount ?? 0) > since), timeoutMs)
+      timer.unref?.()
+      waiters.push(onMount)
+    })
   }
 
   // tools/call answers on an SSE stream: progress notifications keep the agent

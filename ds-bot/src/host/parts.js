@@ -147,9 +147,14 @@ export function historyEntry(event, group) {
     return { answer: false, who: 'user', text: replyText(textOf(event.data.content)), keepAnswers: true }
   }
   if (event.type !== 'user/message' || (source?.kind !== 'user' && source?.kind !== SOURCE_KIND)) return undefined
-  const text = textOf(event.data.content)
+  const rawContent = Array.isArray(event.data.content) ? event.data.content : []
+  const rawText = textOf(rawContent)
+  const imageNotes = rawContent
+    .filter(block => block?.type === 'image')
+    .map(block => (block.name ?? block.attachment?.name ? `[Image: ${block.name ?? block.attachment.name}]` : '[Image]'))
+  const text = [rawText, ...imageNotes].filter(Boolean).join('\n')
   const ours = source.kind === SOURCE_KIND
-  const skipped = (ours && (source.handoff === true || source.role === 'kickoff' || source.role === 'goal')) || (!group && text.startsWith('[Group chat'))
+  const skipped = (ours && (source.handoff === true || source.role === 'kickoff' || source.role === 'goal')) || (!group && rawText.startsWith('[Group chat'))
   // A turn that went on after a handoff did real work, so its answers stay.
   return { answer: false, who: ours ? 'bot' : 'user', text: skipped ? '' : text, keepAnswers: !skipped || (ours && source.resume === true) }
 }

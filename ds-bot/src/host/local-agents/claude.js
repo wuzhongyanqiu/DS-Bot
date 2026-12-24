@@ -2,6 +2,7 @@
 // stdin takes user/control JSON messages; stdout streams the assistant's
 // events until a `result` ends the turn.
 import { cleanEnv, spawnAgent } from './discover.js'
+import { toClaudeContent } from './images.js'
 
 // Claude Code tools that only read; the rest may change files or run something.
 const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'TodoWrite', 'NotebookRead'])
@@ -27,6 +28,10 @@ export class ClaudeEngine {
 
   prompt(session, blocks) {
     return session.prompt(blocks)
+  }
+
+  steer(session, input) {
+    return session.steer(input)
   }
 
   cancel(session) {
@@ -223,12 +228,13 @@ class ClaudeSession {
   }
 
   prompt(blocks) {
-    this.write({ type: 'user', message: { role: 'user', content: blocks } })
+    this.write({ type: 'user', message: { role: 'user', content: toClaudeContent(blocks) } })
     return Promise.resolve()
   }
 
-  async steer(thread, text) {
-    this.prompt([{ type: 'text', text }])
+  async steer(input) {
+    const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
+    return this.prompt(blocks)
   }
 
   cancel() {

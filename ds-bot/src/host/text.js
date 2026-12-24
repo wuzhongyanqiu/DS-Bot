@@ -17,6 +17,12 @@ export const textOf = content => (Array.isArray(content) ? content : [])
   .join('\n')
   .trim()
 
+// Zero-width and BOM format characters survive String.trim() and appear in
+// WeCom/IM mention payloads; strip them before checking whether text is blank.
+const INVISIBLE_FORMAT = /[\u200B-\u200F\u2060\uFEFF]/gu
+export const stripInvisible = value => String(value ?? '').replace(INVISIBLE_FORMAT, '')
+export const visibleText = value => stripInvisible(value).trim()
+
 export const normalize = value => String(value ?? '').trim().toLowerCase()
 
 export const unquote = text => String(text ?? '').trim().replace(/^["'“”「『《]+|["'“”」』》]+$/g, '').trim()
