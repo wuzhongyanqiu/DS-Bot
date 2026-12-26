@@ -23,3 +23,9 @@
 # the seat's child slots may render them, so DSH's own shell stays off.
 - id: ui-settings-general
   disabled: true
+
+# While a Bot works, Enter and Send steer it. The opposite shortcut still
+# queues a message, and an explicit profile preference takes precedence.
+- id: ui-conversation
+  config:
+    busyEnter: steer

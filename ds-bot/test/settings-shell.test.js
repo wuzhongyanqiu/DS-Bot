@@ -88,6 +88,13 @@ test('the bundle patch turns off the DSH settings shell row that dsh-web-app mou
   assert.ok(ours.some(row => row.id === 'ui-settings-general' && row.disabled === true))
 })
 
+test('the bundle defaults busy Enter and Send to steering in the DSH composer', () => {
+  const rows = JSON.stringify(parse(readFileSync(packageFile('@deepseek-ai/dsh-web-app', 'cordis.patch.yml'), 'utf8')))
+  assert.match(rows, /"id":"ui-conversation","name":"@deepseek-ai\/dsh-client-ui-conversation"/)
+  const ours = parse(readFileSync(`${plugin}/cordis.patch.yml`, 'utf8'))
+  assert.equal(ours.find(row => row.id === 'ui-conversation')?.config?.busyEnter, 'steer')
+})
+
 test('onboarding skips DSH\'s preview notice and keeps the ledger order', () => {
   const entries = [
     { options: { id: 'deepseek-official', order: 0 } },

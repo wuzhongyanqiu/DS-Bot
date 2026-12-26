@@ -203,6 +203,12 @@ test('unpaired DM asks once, allow pairs it, next message prompts the Bot', asyn
   assert.equal(s.prompts[0].mode, 'queue')
   assert.match(s.prompts[0].requestId, /^im:telegram:/)
   assert.deepEqual(s.prompts[0].content, [{ type: 'text', text: 'do a thing' }])
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  await dm(s, 'u1', 'change direction')
+  assert.equal(s.prompts.length, 2)
+  assert.equal(s.prompts[1].mode, 'steer')
+  assert.match(s.prompts[1].requestId, /^im:telegram:/)
+  assert.notEqual(s.prompts[1].requestId, s.prompts[0].requestId)
 })
 
 test('unbound group mention replies unbound and records the chat; binding routes mentions', async (t) => {
@@ -221,9 +227,11 @@ test('unbound group mention replies unbound and records the chat; binding routes
   assert.equal(s.prompts.length, 0)
   await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'g1', target: { roomId: 'r1' } })
   // The adapter strips its own mention before the core sees the text.
+  s.emitEvent('r1', 'turn/start', { turn: 1 })
   await gm(s, 'u1', 'hello group')
   assert.equal(s.prompts.length, 1)
   assert.equal(s.prompts[0].sessionId, 'r1')
+  assert.equal(s.prompts[0].mode, 'queue')
   assert.deepEqual(s.prompts[0].content, [{ type: 'text', text: 'hello group' }])
 })
 

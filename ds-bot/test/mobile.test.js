@@ -352,6 +352,22 @@ test('stop-chat ends a Bot own-chat turn, and answers false when nothing runs', 
   await stop()
 })
 
+test('phone follow-ups steer only the running private chat, by Bot or Session id', async (t) => {
+  const { call, emit, sent, stop } = start()
+  t.after(stop)
+  const { chief, writer } = await team(call)
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const send = async ref => assert.equal((await call('send', { sessionId: ref, text: 'change direction' })).value, true)
+  await send(chief)
+  await emit(sessionId, { type: 'turn/start', data: { turn: 1 } })
+  await send(chief)
+  await send(sessionId)
+  await send(writer.id)
+  await emit(sessionId, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await send(chief)
+  assert.deepEqual(sent.filter(entry => entry.prompt).map(entry => entry.prompt.mode), ['queue', 'steer', 'steer', 'queue', 'queue'])
+})
+
 test('a phone stages photos one by one, then send puts them in one message with the text', async () => {
   const { call, sent, stop } = start()
   const { chief } = await team(call)

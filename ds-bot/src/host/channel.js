@@ -883,10 +883,13 @@ export function install(rt) {
         : past?.roomId === undefined && past !== undefined ? rt.chatOf(past.botId)
           : past !== undefined ? rt.sessionOfRoom(rt.roomOf(past.roomId)) : ref
     await rt.ensureCapabilities(sessionId)
+    // Phone and IM bypass the composer. Only steer the addressed Bot's
+    // running private chat. A group round collects its own pending messages.
+    const steer = rt.chatOwners.has(sessionId) && rt.live.get(sessionId)?.turn !== undefined
     await ctx.sessionController.prompt({
       requestId,
       sessionId,
-      mode: 'queue',
+      mode: steer ? 'steer' : 'queue',
       content: blocks,
     }, AbortSignal.timeout(30_000))
   }
