@@ -764,7 +764,9 @@ test('maintenance reload retains old deliveries without replaying them and leave
   original.queued.b[1].at = now
   writeFileSync(join(home, 'inflight.json'), JSON.stringify(original))
 
+  const uptime = t.mock.method(process, 'uptime', () => 0)
   const second = await start(home, undefined, undefined, { deferQueuedOnReloadAt: now - 1 })
+  uptime.mock.restore()
   t.mock.timers.tick(3000)
   await settle(() => second.agentOf('b').calls.length > 0)
   await second.stop()

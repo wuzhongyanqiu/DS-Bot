@@ -284,11 +284,12 @@ export function install(rt) {
     : args?.roomId === undefined ? rt.chatOf(args?.toId) : rt.roomOf(args.roomId)?.sessions?.[args.toId])
 
   // A maintenance reload can leave the existing queue alone. Only accept a
-  // recent operator timestamp from this process. A real restart still recovers
-  // every pending delivery, and new arrivals and interrupted turns are unaffected.
+  // recent operator timestamp. A desktop package move may also restart the host.
+  // New arrivals and interrupted turns are unaffected. Recovery resumes after
+  // the ten-minute deployment window on the next start.
   const reloadAt = rt.config?.deferQueuedOnReloadAt
   const age = Number.isSafeInteger(reloadAt) ? Date.now() - reloadAt : Infinity
-  const defer = age >= 0 && age <= 600_000 && age < process.uptime() * 1000
+  const defer = age >= 0 && age <= 600_000
 
   // A hard stop keeps the inbox, which the Session runs once it wakes; only what DSH
   // cancelled is sent again. The notes stay queued until a turn takes the messages
