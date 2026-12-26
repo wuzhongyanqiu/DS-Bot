@@ -8,6 +8,7 @@ import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { textOf, visibleText } from '../text.js'
 import { STEER_CUT } from '../constants.js'
 import { engineOf, cliMode } from './engines.js'
+import { streamGroupQueries } from './group-query.js'
 import { LoopbackMcp } from './mcp.js'
 import { blocksText, compactBlocks, hasLiveImage, hydrateImageBlock, materializeMessageBlocks } from './images.js'
 
@@ -330,6 +331,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     if (options.signal?.aborted) {
       yield abortedTurn()
+      return
+    }
+    const groupJobs = this.deps.rt?.groupQueries?.take(sessionId)
+    if (groupJobs !== undefined) {
+      yield* streamGroupQueries(this.deps, options, groupJobs)
       return
     }
     const live = await this.liveFor(options)

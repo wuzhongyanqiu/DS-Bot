@@ -78,7 +78,10 @@ export class CodexEngine {
       if (this.child === child) this.onNotice(method, params)
     }
     peer.requestHandler = (method, params) => this.onRequest(method, params)
-    await peer.request('initialize', { clientInfo: { name: 'ds-bot', title: null, version: '1' } }, { timeout: 30_000 })
+    await peer.request('initialize', {
+      clientInfo: { name: 'ds-bot', title: null, version: '1' },
+      ...(this.engine.groupQuery ? { capabilities: { experimentalApi: true } } : {}),
+    }, { timeout: 30_000 })
     peer.notify('initialized', {})
     return peer
   }
@@ -95,7 +98,9 @@ export class CodexEngine {
       case 'item/completed': {
         const item = params?.item ?? {}
         if (thread === undefined) break
-        if (item.type === 'agentMessage' || item.type === 'agent_message') thread.push({ type: 'text', text: item.text ?? '' })
+        if (item.type === 'agentMessage' || item.type === 'agent_message') {
+          if (!this.engine.groupQuery || (method === 'item/completed' && item.phase !== 'commentary')) thread.push({ type: 'text', text: item.text ?? '' })
+        }
         else if (item.type === 'reasoning') thread.push({ type: 'thought', text: (item.content ?? []).join('') || item.text || '' })
         else if (method === 'item/started' && item.type !== undefined) thread.push({ type: 'activity', text: `▸ ${activityOf(item)}`, own: item.type === 'mcpToolCall' && item.server === 'dsbot' })
         else if (method === 'item/completed' && item.type !== undefined) thread.push({ type: 'heartbeat' })
@@ -123,6 +128,10 @@ export class CodexEngine {
 
   // Server-initiated approval requests bridge to the approval tool.
   onRequest(method, params) {
+    if (this.engine.groupQuery) {
+      if (method === 'item/tool/call' && this.queryCall) return this.queryCall(params)
+      return Promise.reject({ code: -32601, message: 'Not available to group queries' })
+    }
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval' || method === 'execCommandApproval' || method === 'patchApproval') {
       const thread = [...this.threads.values()].find(entry => entry.threadId === params?.threadId)
       const options = (params?.availableDecisions ?? params?.decisions ?? ['accept', 'decline']).map(decision => ({ optionId: decision, kind: decision === 'accept' || decision === 'acceptForSession' ? 'allow_once' : 'reject_once', name: decision }))

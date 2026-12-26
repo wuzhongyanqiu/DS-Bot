@@ -10,6 +10,7 @@ import { viewCardText } from '../parts.js'
 import { visibleText } from '../text.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { createReviews } from './reviews.js'
+import { createGroupQueries } from './group-query.js'
 import { adapters } from './platforms/index.js'
 
 const RECONCILE_MS = 15_000
@@ -38,6 +39,8 @@ export function install(rt) {
     const lang = langKey()
     const table = {
       en: {
+        queryText: 'Please send your question as text.',
+        queryFailed: 'I could not finish this query. Please try again later. For subscriptions, check your own list first.',
         requested: 'A connection request was sent to DS Bot; allow it in Settings → IM on the computer.',
         unbound: 'This IM bot is not bound to a Bot yet; pick one in DS Bot Settings → IM.',
         unboundGroup: 'This group is not bound yet; pick a group or a Bot for it in DS Bot Settings → IM.',
@@ -59,6 +62,8 @@ export function install(rt) {
         reject: 'Reject',
       },
       zh: {
+        queryText: '请用文字说明你想查什么。',
+        queryFailed: '暂时无法完成这次查询，请稍后重试。涉及订阅时，请先查看自己的订阅列表。',
         requested: '已向 DS Bot 发出连接请求，请在电脑上的 DS Bot 设置 → IM 里允许。',
         unbound: '这个 IM 机器人还没绑定 Bot，请在 DS Bot 设置 → IM 里选一个。',
         unboundGroup: '这个群还没绑定，请在 DS Bot 设置 → IM 里给它选一个群或 Bot。',
@@ -80,6 +85,8 @@ export function install(rt) {
         reject: '拒绝',
       },
       'zh-TW': {
+        queryText: '請用文字說明你想查什麼。',
+        queryFailed: '暫時無法完成這次查詢，請稍後重試。涉及訂閱時，請先查看自己的訂閱清單。',
         requested: '已向 DS Bot 發出連線請求，請在電腦上的 DS Bot 設定 → IM 裡允許。',
         unbound: '這個 IM 機器人還沒綁定 Bot，請在 DS Bot 設定 → IM 裡選一個。',
         unboundGroup: '這個群還沒綁定，請在 DS Bot 設定 → IM 裡給它選一個群或 Bot。',
@@ -206,7 +213,7 @@ export function install(rt) {
         reject: 'Ablehnen',
       },
     }
-    return (table[lang] ?? table.en)[key] ?? key
+    return table[lang]?.[key] ?? table.en[key] ?? key
   }
 
   // ---------------------------------------------------------------- runtime file
@@ -332,8 +339,12 @@ export function install(rt) {
   }
   const targetsOf = (conn) => {
     const out = []
+    // Only the dedicated reply path can publish to a query group, never a
+    // private chat reflection, permission card, review, or unrelated event.
+    if (conn.groupQuery) return out
     for (const [chatKey, chat] of Object.entries(conn.chats ?? {})) {
       const target = chat.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
+      if (target?.botId && queries.forBot(target.botId)) continue
       out.push({ chatKey, chat, target })
     }
     return out
@@ -400,6 +411,8 @@ export function install(rt) {
     }
   }
   const sendText = (conn, chat, body, buttons, after) => enqueue(conn, chat.key, { chat, text: body, buttons, after })
+  const queries = createGroupQueries(rt, connections, sendText, text)
+  rt.groupQueries = queries
   const sendTo = (conn, chatKey, chat, body, buttons, after) => enqueue(conn, chatKey, { chat, text: body, buttons, after })
 
   // ----------------------------------------------------------------- inbound
@@ -417,6 +430,7 @@ export function install(rt) {
   }
   const resolveTarget = (conn, chat) => {
     const target = chat.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
+    if (conn.groupQuery || (target?.botId && queries.forBot(target.botId))) return undefined
     if (target?.botId !== undefined && rt.botOf(target.botId) !== undefined) return target
     if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
     return undefined
@@ -499,6 +513,14 @@ export function install(rt) {
     const hasMedia = (msg.images?.length ?? 0) > 0 || (msg.files?.length ?? 0) > 0
     if (msg.chat.kind === 'group' && !msg.mentioned) return
     if (body === '' && !hasMedia && !msg.mediaFailed) return
+    if (conn.groupQuery) {
+      if (msg.chat.kind !== 'group' || !msg.chat.key || !msg.sender.id) return
+      if (conn.groupQuery.chatKey) return queries.receive(conn, msg, body)
+      if (!requested(conn, msg)) return
+      await rt.save()
+      await sendText(conn, msg.chat, text('requested'))
+      return
+    }
     if (!paired(conn, msg.sender.id)) {
       if (!requested(conn, msg)) return
       await rt.save()
@@ -575,6 +597,7 @@ export function install(rt) {
   }
 
   const onAction = (conn) => async (action) => {
+    if (conn.groupQuery) return
     if (!paired(conn, action.sender.id)) return
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
@@ -859,6 +882,7 @@ export function install(rt) {
 
   const viewOf = (conn) => ({
     id: conn.id,
+    ...(conn.groupQuery ? { groupQuery: true } : {}),
     platform: conn.platform,
     account: conn.account ?? null,
     botId: conn.botId ?? null,
@@ -877,6 +901,7 @@ export function install(rt) {
       if (platform === undefined || adapters[platform.id] === undefined) throw new Error('This platform is not available yet')
       const bot = rt.botOf(String(body.botId ?? ''))
       if (bot === undefined) throw new Error('Choose a Bot first')
+      if (queries.forBot(bot.id)) throw new Error('This Bot is reserved for its WeCom group.')
       if (platform.login === 'qr') throw new Error('This platform signs in by scanning a code; not available yet')
       const fields = cleanFields(platform, body.fields)
       for (const field of platform.fields) {
@@ -906,6 +931,14 @@ export function install(rt) {
     async 'im-update'(body) {
       const conn = connections()[String(body.id ?? '')]
       if (conn === undefined) throw new Error('No such IM bot')
+      if (body.groupQuery === true) {
+        await queries.arm(conn)
+        return viewOf(conn)
+      }
+      if (conn.groupQuery && (body.botId !== undefined || body.fields !== undefined || body.groupQuery !== undefined)) {
+        throw new Error('This dedicated group connection cannot be retargeted.')
+      }
+      if (body.botId && queries.forBot(body.botId)) throw new Error('This Bot is reserved for its WeCom group.')
       const platform = imPlatform(conn.platform)
       if (platform === undefined) throw new Error('No such platform')
       if (body.botId !== undefined) {
@@ -952,6 +985,10 @@ export function install(rt) {
       if (conn === undefined) throw new Error('No such IM bot')
       const at = (conn.requests ?? []).findIndex(entry => entry.id === String(body.senderId ?? ''))
       if (at === -1) throw new Error('This request is gone')
+      if (body.allow === true && conn.groupQuery) {
+        await queries.bind(conn, conn.requests[at], body)
+        return true
+      }
       const [request] = conn.requests.splice(at, 1)
       if (body.allow === true) {
         conn.paired = [...(conn.paired ?? []), { id: request.id, name: request.name, at: Date.now() }]
@@ -978,6 +1015,9 @@ export function install(rt) {
     async 'im-chat'(body) {
       const conn = connections()[String(body.id ?? '')]
       if (conn === undefined) throw new Error('No such IM bot')
+      if (conn.groupQuery || (body.target?.botId && queries.forBot(body.target.botId))) {
+        throw new Error('This dedicated group connection cannot be retargeted.')
+      }
       const chat = conn.chats?.[String(body.chatKey ?? '')]
       if (chat === undefined) throw new Error('No such chat')
       if (body.remove === true) {
@@ -1066,6 +1106,7 @@ export function install(rt) {
 
   // ----------------------------------------------------------------- outbound
   ctx.on('session/event', (session, event) => {
+    queries.event(session, event)
     reviews.event(session, event)
     const botId = rt.chatOwners.get(session.id)
     if (botId === undefined) {

@@ -872,7 +872,7 @@ export function install(rt) {
   // How a user message reaches a Session: a Bot id, a group chat's id, or an earlier
   // part of either resolves to its current part. `content` is the prompt blocks DSH
   // takes (text, image, file receipts); `requestId` lands on the message's source.
-  async function sendUser({ sessionId: ref, content, requestId = randomUUID() }) {
+  async function sendUser({ sessionId: ref, content, requestId = randomUUID(), queueOnly = false }) {
     const blocks = (Array.isArray(content) ? content : []).filter(block => block !== null && typeof block === 'object'
       && (block.type !== 'text' || visibleText(block.text) !== ''))
     if (blocks.length === 0) return false
@@ -885,7 +885,7 @@ export function install(rt) {
     await rt.ensureCapabilities(sessionId)
     // Phone and IM bypass the composer. Only steer the addressed Bot's
     // running private chat. A group round collects its own pending messages.
-    const steer = rt.chatOwners.has(sessionId) && rt.live.get(sessionId)?.turn !== undefined
+    const steer = !queueOnly && rt.chatOwners.has(sessionId) && rt.live.get(sessionId)?.turn !== undefined
     await ctx.sessionController.prompt({
       requestId,
       sessionId,

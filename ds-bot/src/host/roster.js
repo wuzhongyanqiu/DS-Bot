@@ -418,6 +418,13 @@ export function install(rt) {
   async function updateBot(id, patch, actorId, fromSessionId) {
     const bot = rt.botOf(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    if (rt.groupQueries?.forBot(id) && ((patch.private !== undefined && patch.private !== true)
+      || (patch.permission !== undefined && !['read-only', 'danger-full-access'].includes(patch.permission))
+      || (patch.workDir !== undefined && patch.workDir !== bot.workDir)
+      || (patch.model !== undefined && !String(patch.model).startsWith('local-codex-cli/'))
+      || actorId !== undefined)) {
+      throw new Error('Only the owner can configure a dedicated WeCom Bot. Keep it private and on Codex in its own folder.')
+    }
     // An isolation space locks what the Bot may touch, not who it is: its profile and
     // memory stay editable. Only a preset other than the one it already holds, or a
     // different folder, is refused. A patch that repeats the current value is allowed,

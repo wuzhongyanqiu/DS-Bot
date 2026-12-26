@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -119,6 +119,95 @@ const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
 })
 const gm = (s, senderId, text, { mentioned = true, chat = { key: 'g1', kind: 'group', title: 'Group One' }, ...extra } = {}) => s.fake.handlers.onMessage({
   chat, sender: { id: senderId, name: `User ${senderId}` }, text, mentioned, ...extra,
+})
+
+test('a WeCom query group pairs the approved chat, not a personal sender, and never fans out private items', async (t) => {
+  const seed = TEAM()
+  seed.rooms = {}
+  Object.assign(seed.bots.b, { model: 'local-codex-cli/fake', private: true, permission: 'read-only', workDir: '/fake/query' })
+  const searchUrls = []
+  const web = {
+    async fetch({ url }) {
+      searchUrls.push(url)
+      const content = readFileSync(new URL('./fixtures/bing.html', import.meta.url), 'utf8')
+      return { url, statusCode: 200, body: { kind: 'html', content }, truncated: false }
+    },
+  }
+  const s = await start({ platform: 'wecom', seed, services: { web } })
+  t.after(s.stop)
+  const api = s.rt.imEndpoint
+  const { id } = await api('im-add', { platform: 'wecom', botId: 'b', fields: FIELDS.wecom })
+  const armed = await api('im-update', { id, groupQuery: true })
+  assert.equal(armed.groupQuery, true)
+  await dm(s, 'owner', 'direct')
+  await gm(s, 'owner', 'ordinary chat', { mentioned: false })
+  assert.equal(s.fake.sent.length, 0)
+  await gm(s, 'owner', 'pair')
+  const conn = s.rt.state.im.connections[id]
+  assert.equal(conn.requests.length, 1)
+  const pair = { id, senderId: 'owner', allow: true, groupQuery: true, chatKey: 'g1', title: 'Team' }
+  await assert.rejects(api('im-pair', { ...pair, chatKey: 'g2' }), /matching/)
+  await assert.rejects(api('im-pair', { ...pair, groupQuery: false }), /matching/)
+  await api('im-pair', pair)
+  assert.equal(conn.paired.length, 0)
+  assert.equal(conn.requests.length, 0)
+  assert.deepEqual(conn.chats.g1.target, { botId: 'b' })
+  await assert.rejects(api('im-update', { id, botId: 'a' }), /retargeted/)
+  await assert.rejects(api('im-chat', { id, chatKey: 'g1', target: { botId: 'a' } }), /retargeted/)
+  await assert.rejects(s.rt.updateBot('b', { permission: 'danger-full-access' }, 'a'), /owner/)
+  await assert.rejects(s.rt.updateBot('b', { private: false }), /private/)
+  await assert.rejects(api('im-add', { platform: 'wecom', botId: 'b', fields: FIELDS.wecom }), /reserved/)
+  s.fake.sent.length = 0
+  await dm(s, 'owner', 'ignored')
+  await gm(s, 'other', 'ignored', { chat: { key: 'elsewhere', kind: 'group' } })
+  await gm(s, 'owner', 'also ignored', { mentioned: false })
+  s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'private desktop answer' }] } })
+  assert.equal(s.fake.sent.length, 0)
+  assert.equal(s.prompts.length, 0)
+  await gm(s, 'member2', 'Find public updates')
+  assert.equal(s.prompts.length, 1)
+  assert.equal(s.prompts[0].sessionId, 'b')
+  assert.equal(s.prompts[0].mode, 'queue')
+  assert.equal(s.rt.groupQueries.take('a'), undefined)
+  s.emitEvent('b', 'user/message', { source: { kind: 'user', rpcId: 'im:wecom:query:invented' } })
+  assert.deepEqual(s.rt.groupQueries.take('b'), [])
+  const request = { source: { kind: 'user', rpcId: s.prompts[0].requestId } }
+  s.emitEvent('b', 'user/message', request)
+  const [job] = s.rt.groupQueries.take('b')
+  assert.equal(job.question, 'Find public updates')
+  assert.deepEqual(job.schedules.tools.map(t => t.name), ['query_list'])
+  const results = await job.search('changelog', AbortSignal.timeout(1000))
+  assert.ok(searchUrls.some(url => new URL(url).searchParams.get('q') === 'changelog'))
+  assert.ok(results.sources.length > 0 && results.sources.length <= 8)
+  assert.match(results.sources[0].url, /^https:\/\//)
+  await job.publish('public answer')
+  assert.deepEqual(s.fake.sent.map(item => [item.chat.key, item.text]), [['g1', 'public answer']])
+  s.emitEvent('b', 'user/message', request)
+  assert.deepEqual(s.rt.groupQueries.take('b'), [])
+  const ref = 'aaaabbbb-cccc-dddd-eeee-aaaaaaaabbbb'
+  const scheduled = { source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE REMINDER]\nreminder_prompt_json: "WeCom public query ' + ref + '"' }] }
+  s.emitEvent('b', 'user/message', scheduled)
+  assert.deepEqual(s.rt.groupQueries.take('b'), [])
+  conn.groupQuery.tasks[ref] = { topic: 'Official announcements' }
+  s.emitEvent('b', 'user/message', scheduled)
+  const [due] = s.rt.groupQueries.take('b')
+  assert.equal(due.question, 'Official announcements')
+  assert.equal(due.schedules, undefined)
+  assert.equal(typeof due.search, 'function')
+  await api('im-update', { id, enabled: false })
+  assert.equal(job.active(), false)
+  await due.publish('ignored after disconnect')
+  assert.equal(s.fake.sent.length, 1)
+})
+
+test('an existing private user or a main Bot cannot be repurposed as a group query connection', async (t) => {
+  const s = await start({ platform: 'wecom' })
+  t.after(s.stop)
+  const { id } = await add(s)
+  await assert.rejects(s.rt.imEndpoint('im-update', { id, groupQuery: true }), /dedicated/)
+  await dm(s, 'existing', 'hello')
+  await s.rt.imEndpoint('im-pair', { id, senderId: 'existing', allow: true })
+  assert.equal(s.rt.state.im.connections[id].paired.length, 1)
 })
 
 test('WeCom ASR uses only the selected prepared host-local provider', async (t) => {
