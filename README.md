@@ -83,7 +83,9 @@ Any bot can hand work to other bots with @, and those bots do the work on their 
 
 If you have private work that you only want to discuss with one bot, turn on Private in its settings and give it a separate working folder. Other bots cannot read its folder, memory or chat history, and sending messages to other bots or writing files outside its folder requires your approval. Even if you delete it, its folder and records stay protected until you release them in Settings.
 
-Note that a private bot cannot be a main bot or join group chats. This boundary only isolates it from other bots in your team, not as an OS sandbox: if you give it shell or network access, its commands can still read and write system files or reach the network, and its model provider still receives the conversation.
+A private bot cannot be a main bot or join ordinary group chats. For a dedicated WeCom reader, the owner can set up one [internal editorial room](docs/plans/2026-12-26-wecom-group-query.md#internal-editorial-room) with the report editor. They share only room text and the public issue directory through separate read-only Codex sessions.
+
+Privacy rules apply to team tools. Shell or network access can still reach the computer’s files or the network, and the model provider receives the conversation.
 
 ### Local agents
 

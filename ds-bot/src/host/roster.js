@@ -1,7 +1,7 @@
 // Roster: creating, changing, and deleting Bots and group chats, the Main Bot role, and
 // the first Main Bot of a new team.
 import { randomUUID } from 'node:crypto'
-import { mkdir, realpath } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rmdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { HIDDEN_TOOLS, MAX_AVATAR_IMAGE, ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
@@ -418,6 +418,10 @@ export function install(rt) {
   async function updateBot(id, patch, actorId, fromSessionId) {
     const bot = rt.botOf(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    if (patch.model !== undefined && !String(patch.model).startsWith('local-codex-cli/')
+      && Object.values(state.rooms).some(room => room.editionDesk && room.members.includes(id))) {
+      throw new Error('Both members of the internal editorial room must stay on local Codex.')
+    }
     if (rt.groupQueries?.forBot(id) && ((patch.private !== undefined && patch.private !== true)
       || (patch.permission !== undefined && !['read-only', 'danger-full-access'].includes(patch.permission))
       || (patch.workDir !== undefined && patch.workDir !== bot.workDir)
@@ -743,16 +747,39 @@ export function install(rt) {
     return holdName('room', custom, () => buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId }))
   }
 
-  async function buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId }) {
+  // Only the owner channel exposes this entrance. Normal rooms and team tools
+  // keep their unconditional prohibition on private members.
+  async function createEditionRoom({ editor, reader, name, notice }) {
+    const members = [editor, reader]
+    const desks = rt.groupQueries?.desks
+    const editionDesk = desks?.pair(editor, reader)
+    if (!editionDesk) throw new Error('Choose a local Codex editor and an active private WeCom assistant.')
+    desks.check(editionDesk, members)
+    const custom = cleanRoomName(name ?? '')
+    if (!custom) throw new Error('Name the internal editorial room.')
+    return holdName('room', custom, async () => {
+      const workDir = await mkdtemp(join(rt.home, 'edition-room-'))
+      try {
+        if (await rt.privateClash(workDir)) throw new Error('An editorial room needs a separate folder.')
+        return await buildRoom({ members, custom, notice, mode: 'everyone', adminId: editor, editionDesk, workDir })
+      } catch (error) {
+        await rmdir(workDir).catch(() => {})
+        throw error
+      }
+    })
+  }
+
+  async function buildRoom({ members, custom, notice, mode, adminId, createdBy, section, sectionId, editionDesk, workDir }) {
     const title = custom || autoRoomName(members)
     // The group's own Session only relays; like a member's it moves to a fresh part
     // in the group's folder once the group has one (parts.js).
-    const id = await createSession(title)
+    const id = await createSession(title, editionDesk ? { dir: workDir } : undefined)
     try {
       // A member deleted while the Session was made stays out, and the group is checked
       // again as it is written.
       const live = members.filter(member => rt.botOf(member))
-      checkMembers(live)
+      if (editionDesk) rt.groupQueries.desks.check(editionDesk, live)
+      else checkMembers(live)
       const lead = adminId === null || live.includes(adminId) ? adminId : defaultAdmin(live, createdBy)
       const name = custom || autoRoomName(live)
       const isolatedRoom = live.every(member => rt.botOf(member)?.isolation === true)
@@ -762,6 +789,7 @@ export function install(rt) {
         name,
         ...(custom ? { named: true } : {}),
         ...(isolatedRoom ? { isolation: true } : {}),
+        ...(editionDesk ? { editionDesk, workDir, permission: 'read-only' } : {}),
         ...(resolvedSecId ? { sectionId: resolvedSecId } : {}),
         members: live,
         admin: lead,
@@ -791,6 +819,14 @@ export function install(rt) {
   // await: another change or a deleted Bot may have come in meanwhile, and `add` and
   // `remove` apply to the members the group has then.
   function planRoomChange(room, patch, actorId) {
+    if (room.editionDesk && (actorId !== undefined || patch.add?.length || patch.remove?.length
+      || (patch.members !== undefined && (!Array.isArray(patch.members) || patch.members.length !== 2
+        || room.members.some(member => !patch.members.includes(member))))
+      || (patch.admin !== undefined && patch.admin !== room.admin)
+      || (patch.workDir !== undefined && patch.workDir !== room.workDir)
+      || (patch.permission !== undefined && patch.permission !== 'read-only'))) {
+      throw new Error('This internal editorial room has two fixed members, its own folder and read-only permissions.')
+    }
     const byMain = actorId === undefined || rt.isMain(actorId)
     const byAdmin = !byMain && rt.isAdminOf(room, actorId)
     if (!byMain && !byAdmin) throw new Error(`Only the user, a Main Bot, or the admin of "${room.name}" can change it`)
@@ -968,6 +1004,9 @@ export function install(rt) {
   async function deleteBot(id) {
     const bot = rt.botOf(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    if (Object.values(state.rooms).some(room => room.editionDesk && room.members.includes(id))) {
+      throw new Error('Delete the internal editorial room before removing either member.')
+    }
     if (rt.isMain(id)) throw new Error('A Main Bot cannot be deleted; remove its Main Bot role first')
     // Before the Bot and its group Sessions leave the state, which the archive reads.
     const archived = rt.archiveBotMemory(id)
@@ -1051,7 +1090,7 @@ export function install(rt) {
   Object.assign(rt, {
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
     saveSection, reorderSections, deleteSection,
-    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
+    roomBusy, autoRoomName, retitleRoom, createRoom, createEditionRoom, updateRoom, deleteRoom,
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, userWrote, userAnswered,
   })
 }

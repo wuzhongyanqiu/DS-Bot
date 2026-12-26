@@ -146,6 +146,7 @@ export function install(rt) {
       if (service === null) throw invalid('Automation tasks are off in DSH')
       const bot = rt.botOf(body.target)
       const room = rt.roomOf(body.target)
+      if (room?.editionDesk) throw invalid('Use the editor’s existing schedule for the shared report.')
       if (bot === undefined && room === undefined) throw invalid('No such Bot or group chat')
       const title = String(body.title ?? '').trim()
       const prompt = String(body.prompt ?? '').trim()

@@ -413,7 +413,7 @@ export function install(rt) {
     await rt.resolveAgent(id)
       .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
     await rt.ensureCapabilities(id)
-    return { id, brief: await rt.ownChatBrief(member) }
+    return { id, brief: room.editionDesk ? undefined : await rt.ownChatBrief(member) }
   }
 
   // Lines from before the round's opening message are kept apart from this round, so
@@ -1068,7 +1068,11 @@ export function install(rt) {
       dropMemberFromBatch(room, member.id)
       return
     }
-    const prompt = roomPrompt(room, member, round, slot, await finishedLines(room, slot))
+    // The private reader and its editor get only the room's text via the
+    // dedicated adapter. Do not hydrate attachments or chat references here.
+    const prompt = room.editionDesk
+      ? { text: 'Review the internal editorial discussion.', images: [], files: [] }
+      : roomPrompt(room, member, round, slot, await finishedLines(room, slot))
     round.shown?.push(member.id)
     const text = session.brief === undefined ? prompt.text : `${session.brief}\n\n${prompt.text}`
     const said = []
@@ -1286,15 +1290,16 @@ export function install(rt) {
     for (const post of posts.filter(item => !item.kickoff && !event(item) && item.logged === undefined)) {
       // Image readings go into the log only; `@` names are picked from what the user typed.
       // Images and files stay with their line and reach each member the line is shown to.
-      const readings = post.images === undefined ? [] : await rt.imagesForGroup(post.images, rt.sessionOfRoom(room))
-      const text = [post.text, ...readings, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
+      const readings = room.editionDesk || post.images === undefined ? [] : await rt.imagesForGroup(post.images, rt.sessionOfRoom(room))
+      const text = room.editionDesk ? (post.text || '[No text provided. Ask for a text question.]')
+        : [post.text, ...readings, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
       const who = post.botId ? rt.botOf(post.botId)?.name ?? post.name ?? 'Bot' : 'User'
       say(room, {
         who,
         ...(post.botId ? { botId: post.botId } : {}),
         text,
-        ...(post.images === undefined ? {} : { images: post.images }),
-        ...(post.files === undefined ? {} : { files: post.files }),
+        ...(room.editionDesk || post.images === undefined ? {} : { images: post.images }),
+        ...(room.editionDesk || post.files === undefined ? {} : { files: post.files }),
         ...(post.via === undefined ? {} : { via: post.via }),
         // The group's own Session shows the message; a goal draft's trigger it hides.
         ...(post.goal === 'draft' ? {} : { session: true }),
@@ -2035,6 +2040,14 @@ export function install(rt) {
   // relay step is synthesized here. Auxiliary calls such as titles, and DS Bot's own
   // calls for the room such as image readings, still reach the model.
   ctx.on('llm/stream', (options, next) => {
+    // No auxiliary model calls for the internal room. Its relay is synthetic
+    // and only the dedicated local Codex route may speak as a member.
+    const owner = rt.groupOwners.get(options.sessionId) ?? rt.pastOwners.get(options.sessionId)
+    const desk = rt.roomOf(owner?.roomId ?? options.sessionId)?.editionDesk
+    if (desk && (options.purpose !== undefined || rt.ownRequest(options)
+      || (owner && (options.provider !== 'local-codex-cli' || !rt.groupOwners.has(options.sessionId))))) {
+      return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+    }
     if (options.sessionId === undefined || options.purpose !== undefined || rt.ownRequest(options)) return next()
     return (async function* relayOrPass() {
       await rt.load()

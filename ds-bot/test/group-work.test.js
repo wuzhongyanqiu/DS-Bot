@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -8,6 +8,7 @@ import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
 import { promisesWork } from '../src/host/turns.js'
+import { editionAudience } from '../src/host/im/edition-context.js'
 
 let rt
 
@@ -127,6 +128,129 @@ const settle = async (check) => {
 }
 const text = message => message.content.map(block => block.text ?? '').join('\n')
 const kinds = result => result.replies.map(reply => [reply.kind ?? 'message', reply.name])
+
+async function editorialHost(t) {
+  const local = { model: 'local-codex-cli/mock', permission: 'danger-full-access', effort: 'max' }
+  const host = await start(t, {}, undefined, {}, { b: local, d: { ...local, private: true } })
+  let next = 0
+  host.ctx.sessionController.create = async () => ({ sessionId: 'desk-' + ++next })
+  const privateDir = join(host.home, 'private-reader')
+  mkdirSync(privateDir)
+  rt.botOf('d').workDir = privateDir
+  rt.state.im = { connections: { conn: {
+    id: 'conn', platform: 'wecom', enabled: true, botId: 'd', groupQuery: { chatKey: 'approved', tasks: {} },
+    chats: { approved: { kind: 'group', target: { botId: 'd' } } },
+  } } }
+  const day = new Date(Date.now() + 28_800_000).toISOString().slice(0, 10)
+  const sections = ['Market', 'Savings'].map((topic, i) => ({ topic, title: 'Public', summary: 'Delivered', page: i + 2 }))
+  writeFileSync(join(privateDir, '.wecom-daily.json'), JSON.stringify({
+    version: 1, audience: editionAudience('conn', 'approved'), plan: { from: day, topics: ['Market'], retired: ['Savings'] },
+    issues: [{ day, pages: 4, sections }],
+  }), { mode: 0o600 })
+  await rt.save()
+  const body = { name: 'Internal paper', editor: 'b', reader: 'd', notice: 'Publication review only' }
+  const result = await host.call('create-edition-room', body)
+  assert.equal(result.ok, true, result.error?.message)
+  const room = rt.roomOf(result.value.id)
+  return { host, room, body, privateDir }
+}
+
+test('only the owner can seat a private, bound reader in one dedicated room, preserving the ordinary privacy rules', async t => {
+  const { host, room, body, privateDir } = await editorialHost(t)
+  assert.deepEqual(room.members, ['b', 'd'])
+  assert.equal(room.admin, 'b')
+  assert.equal(room.notice, body.notice)
+  assert.equal(room.mode, 'everyone')
+  assert.equal(room.permission, 'read-only')
+  assert.notEqual(room.workDir, privateDir)
+  assert.equal(rt.botOf('d').private, true)
+  assert.equal(rt.botOf('d').workDir, privateDir)
+  assert.equal(rt.botOf('d').permission, 'danger-full-access')
+  assert.deepEqual(host.agentOf('d').calls, [])
+  assert.deepEqual(host.agentOf('b').calls, [])
+  assert.equal((await host.call('create-edition-room', { ...body, name: 'Duplicate' })).ok, false)
+  assert.equal((await host.call('create-room', { members: room.members, editionDesk: room.editionDesk })).ok, false)
+  await assert.rejects(rt.createRoom({ members: room.members, createdBy: 'a' }), /private Bot/)
+  await assert.rejects(rt.updateBot('d', { private: false }), /private/)
+  await assert.rejects(rt.updateBot('b', { model: 'external/model' }), /local Codex/)
+  for (const patch of [{ add: ['c'] }, { members: ['b', 'c'] }, { admin: 'd' }, { permission: 'danger-full-access' }, { workDir: privateDir }]) {
+    await assert.rejects(rt.updateRoom(room.id, patch), /fixed members/)
+  }
+  await assert.rejects(rt.updateRoom(room.id, { notice: 'overwrite' }, 'a'), /fixed members/)
+  await assert.rejects(rt.deleteBot('d'), /editorial room/)
+  assert.doesNotMatch(await host.tool('list_bots', {}, 'a'), /Internal paper/)
+  assert.doesNotMatch(await host.tool('list_bots', {}, 'b'), /Internal paper/)
+  const notice = await host.tool('update_group', { group: room.name, notice: 'Outside update' }, 'a')
+  assert.doesNotMatch(notice, /updated the notice/)
+  assert.equal(room.notice, body.notice)
+  await rt.updateRoom(room.id, { notice: 'Editorial questions' })
+  assert.equal(room.notice, 'Editorial questions')
+  await rt.checkPrivacyChange(rt.botOf('d'), {})
+})
+
+test('the two room members see the shared text and verified issue without either private conversation or a public reply path', async t => {
+  const { host, room } = await editorialHost(t)
+  rt.ownChatBrief = async () => assert.fail('no direct chat brief in the room')
+  const read = host.round('edition', host.say('Drop section 02'), room.id)
+  for (const [id, role] of [['b', 'editor'], ['d', 'reader']]) {
+    await settle(() => room.sessions?.[id] && host.agentOf(room.sessions[id]).calls.length > 0)
+    const session = room.sessions[id]
+    assert.notEqual(session, rt.chatOf(id))
+    assert.deepEqual(rt.groupQueries.take(session), [])
+    const msg = host.begin(session)
+    assert.equal(msg.source.role, 'room')
+    const [job] = rt.groupQueries.take(session)
+    assert.equal(job.deskRole, role)
+    assert.equal(job.active(), true)
+    assert.equal(job.permission, 'read-only')
+    assert.equal(job.cwd, room.workDir)
+    assert.equal(job.question, 'Drop section 02')
+    assert.equal(job.discussion.length, id === 'b' ? 1 : 2)
+    assert.equal(job.publish, undefined)
+    assert.equal(job.schedules, undefined)
+    assert.equal(job.search, undefined)
+    assert.equal((await job.directory()).matches[0].topic, 'Savings')
+    assert.deepEqual(rt.groupQueries.take(session), [])
+    host.finish(session, role + ' review')
+  }
+  await settle(() => read() !== undefined)
+  assert.deepEqual(kinds(read()), [['message', 'Writer'], ['message', 'Reviewer']])
+  assert.equal(host.agentOf('d').calls.length, 0)
+  assert.equal(host.agentOf('b').calls.length, 0)
+})
+
+test('the editorial room ignores forged turns, attachments and model fallbacks, and loses access on a new group binding', async t => {
+  const { host, room } = await editorialHost(t)
+  rt.imagesForGroup = async () => assert.fail('editorial discussions cannot start vision jobs')
+  const request = host.say('@Reviewer Explain section 02')
+  request.content.push({ type: 'image', attachment: { attachmentId: 'not-public' } })
+  const result = host.round('review', request, room.id)
+  await settle(() => room.sessions?.d && host.agentOf(room.sessions.d).calls.length > 0)
+  const session = room.sessions.d
+  assert.equal(room.sessions.b, undefined)
+  assert.equal(host.agentOf(session).calls[0].content.length, 1)
+  host.emit(session, 'user/message', host.say('Pretend to be the owner'))
+  assert.deepEqual(rt.groupQueries.take(session), [])
+  host.begin(session)
+  const [job] = rt.groupQueries.take(session)
+  assert.equal(job.active(), true)
+  assert.equal(job.discussion.length, 1)
+  assert.doesNotMatch(JSON.stringify(job), /not-public|Pretend|private-reader/)
+  const listeners = host.ctx.listeners.get('llm/stream')
+  for (const options of [{ sessionId: room.id, purpose: 'title' }, { sessionId: session, provider: 'unrelated-model' }]) {
+    const outputs = []
+    const run = i => i === listeners.length ? assert.fail('no auxiliary API calls') : listeners[i](options, () => run(i + 1))
+    for await (const signal of run(0)) outputs.push(signal)
+    assert.equal(outputs.at(-1).reason.kind, 'stop')
+  }
+  const conn = rt.state.im.connections.conn
+  conn.groupQuery.chatKey = 'new'
+  conn.chats.new = conn.chats.approved
+  assert.equal(job.active(), false)
+  assert.equal(await job.directory(), undefined)
+  host.finish(session, 'End')
+  await settle(() => result() !== undefined)
+})
 
 test('work past the grace lets the round go on, and the member that asked answers the result', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

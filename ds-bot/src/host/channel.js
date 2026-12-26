@@ -423,6 +423,11 @@ export function install(rt) {
             replace: typeof body.replace === 'string' ? body.replace : undefined,
           })
           return ok(view())
+        case 'create-edition-room': {
+          await rt.load()
+          const room = await rt.createEditionRoom({ editor: body.editor, reader: body.reader, name: body.name, notice: body.notice })
+          return ok({ id: room.id, name: room.name, members: room.members })
+        }
         case 'create-room': {
           await rt.load()
           const room = await rt.createRoom({ members: Array.isArray(body.members) ? body.members : [], name: body.name, section: body.section, sectionId: body.sectionId, ...(typeof body.admin === 'string' ? { admin: body.admin } : {}) })

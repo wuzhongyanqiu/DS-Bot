@@ -352,7 +352,7 @@ export function install(rt) {
   // Chats of this connection that listen to a Bot's own chat or a group.
   const listeners = (conn, match) => targetsOf(conn).filter(({ target, chatKey }) => {
     if (match.botId !== undefined) return target?.botId === match.botId && rt.botOf(target.botId) !== undefined && (!match.card || reviews.accepts(conn, match.botId, chatKey))
-    if (match.roomId !== undefined) return target?.roomId === match.roomId && rt.roomOf(target.roomId) !== undefined
+    if (match.roomId !== undefined) return target?.roomId === match.roomId && rt.roomOf(target.roomId) !== undefined && !rt.roomOf(target.roomId).editionDesk
     return false
   })
 
@@ -432,7 +432,7 @@ export function install(rt) {
     const target = chat.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
     if (conn.groupQuery || (target?.botId && queries.forBot(target.botId))) return undefined
     if (target?.botId !== undefined && rt.botOf(target.botId) !== undefined) return target
-    if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
+    if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined && !rt.roomOf(target.roomId).editionDesk) return target
     return undefined
   }
 
@@ -1027,7 +1027,7 @@ export function install(rt) {
       } else if (body.target !== undefined) {
         const target = body.target
         if (target.botId !== undefined && rt.botOf(target.botId) === undefined) throw new Error('Choose a Bot or a group')
-        if (target.roomId !== undefined && rt.roomOf(target.roomId) === undefined) throw new Error('Choose a Bot or a group')
+        if (target.roomId !== undefined && (rt.roomOf(target.roomId) === undefined || rt.roomOf(target.roomId).editionDesk)) throw new Error('Choose a Bot or an ordinary group')
         chat.target = target.botId !== undefined ? { botId: String(target.botId) } : { roomId: String(target.roomId) }
       }
       await rt.save()

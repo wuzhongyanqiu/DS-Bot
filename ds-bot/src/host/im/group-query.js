@@ -5,6 +5,7 @@ import { reminderText } from '../schedules.js'
 import { createAutoSearchProvider } from '../../../web-search.js'
 import { querySchedules } from './query-schedules.js'
 import { editionQuestion, readEditions } from './edition-context.js'
+import { editionRooms } from './edition-room.js'
 
 const validBot = (rt, bot) => bot?.private === true && ['read-only', 'danger-full-access'].includes(bot.permission)
   && !rt.isMain(bot.id) && !!bot.workDir && rt.engineOfBot(bot) === 'local-codex-cli'
@@ -24,6 +25,8 @@ export function createGroupQueries(rt, connections, sendText, translate) {
   const ready = conn => live(conn) && !!conn.groupQuery?.chatKey
     && conn.chats?.[conn.groupQuery.chatKey]?.kind === 'group'
     && conn.chats[conn.groupQuery.chatKey].target?.botId === conn.botId
+
+  const desks = editionRooms(rt, forBot, ready)
 
   async function arm(conn) {
     const bot = rt.botOf(conn.botId)
@@ -82,6 +85,7 @@ export function createGroupQueries(rt, connections, sendText, translate) {
   // no ticket. A reminder only carries an opaque reference to a registered query.
   function event(session, event) {
     if (event.type !== 'user/message') return
+    if (desks.event(session.id, event.data?.source)) return
     const conn = forBot(rt.chatOwners.get(session.id))
     if (!conn || !ready(conn)) return
     const { source, content } = event.data ?? {}
@@ -103,6 +107,8 @@ export function createGroupQueries(rt, connections, sendText, translate) {
   }
 
   function take(sessionId) {
+    const deskJobs = desks.take(sessionId)
+    if (deskJobs !== undefined) return deskJobs
     const conn = forBot(rt.chatOwners.get(sessionId))
     if (!conn) return
     const jobs = waiting.get(sessionId) ?? []
@@ -136,5 +142,5 @@ export function createGroupQueries(rt, connections, sendText, translate) {
       }
     })
   }
-  return { forBot, arm, bind, receive, event, take }
+  return { forBot, arm, bind, receive, event, take, desks }
 }

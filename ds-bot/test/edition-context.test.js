@@ -140,3 +140,47 @@ test('a real mention hands Codex the public directory without any subscription t
   assert.equal(other.groupEdition.latest.columns[6].summary, undefined)
   assert.deepEqual((await mention('memberA', '取消订阅 07abce08')).schedules.tools.map(q => q.name).filter(k => k === 'query_cancel'), ['query_cancel'])
 })
+
+test('internal editorial room sessions ignore profile tools, private history and the external transport', async () => {
+  const calls = []
+  const engine = new CodexEngine('local-codex-cli', { groupQuery: true }, {})
+  engine.ensure = async () => ({
+    async request(method, args) {
+      calls.push([method, args])
+      if (method === 'config/read') return { config: { mcp_servers: { inbox: { enabled: true } } } }
+      if (method === 'thread/start') return { thread: { id: 'desk' }, approvalPolicy: 'never', sandbox: { type: 'readOnly' } }
+      if (method !== 'turn/start') throw new Error('unexpected RPC')
+      engine.onNotice('item/completed', { threadId: 'desk', item: { type: 'agentMessage', phase: 'final_answer', text: 'Internal review' } })
+      engine.onNotice('turn/completed', { threadId: 'desk', turn: { id: 'done', status: 'completed' } })
+      return { turn: { id: 'done' } }
+    },
+  })
+  const job = {
+    deskRole: 'reader', question: 'Discuss this', discussion: [{ speaker: 'user', text: 'Discuss this' }],
+    name: 'Reviewer', instructions: 'Report only', permission: 'danger-full-access', cwd: '/empty', active: () => true,
+    publish() { assert.fail('internal content cannot be forwarded') },
+    search() { assert.fail('no public search') },
+    schedules: { tools: [{ name: 'query_cancel' }] }, directory: () => ({ plan }),
+  }
+  const options = {
+    provider: 'local-codex-cli', model: 'mock', reasoningEffort: 'max', sessionId: 'desk',
+    messages: [{ role: 'user', content: 'secret from another session' }],
+  }
+  const chunks = []
+  for await (const chunk of streamGroupQueries({ spawnEngine: () => engine }, options, [job])) chunks.push(chunk)
+  const start = calls[1][1]
+  assert.equal(start.sandbox, 'read-only')
+  assert.equal(start.ephemeral, true)
+  assert.deepEqual(start.environments, [])
+  assert.equal(start.config.mcp_servers.inbox.enabled, false)
+  assert.equal(start.config.features.shell_tool, false)
+  assert.equal(start.config.web_search, 'disabled')
+  assert.deepEqual(start.dynamicTools, [])
+  assert.doesNotMatch(JSON.stringify(calls), /secret from another session/)
+  const body = JSON.parse(calls[2][1].input[0].text)
+  assert.equal(body.source, 'internal editorial room')
+  assert.deepEqual(body.discussion, job.discussion)
+  assert.deepEqual(body.groupEdition.plan, plan)
+  assert.equal(calls[2][1].effort, 'max')
+  assert.equal(chunks.find(c => c.type === 'text-delta').text, 'Internal review')
+})

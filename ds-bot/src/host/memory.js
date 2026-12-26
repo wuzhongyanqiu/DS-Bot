@@ -397,7 +397,7 @@ export function install(rt) {
   // only from their conversations in that group. The user may do everything from
   // the memory panel.
 
-  const writesTeam = botId => rt.isMain(botId) || Object.values(state.rooms).some(room => room.admin === botId)
+  const writesTeam = botId => rt.isMain(botId) || Object.values(state.rooms).some(room => !room.editionDesk && room.admin === botId)
 
   // `raw` names a scope: "own", "group", "team", or a Bot. Undefined for the default.
   // "group" is the group the caller speaks in, so no other group's memory can be named.

@@ -167,8 +167,8 @@ export function install(rt) {
   const botNamed = ref => (typeof ref === 'string' && ref !== '' ? rt.findBot(ref) ?? rt.findBot(unquote(ref)) : undefined)
 
   // Tools between Bots. Other Bots may not reach a private Bot; what a private Bot sends
-  // to them is the user's to allow. A private Bot is no member of a group, which the
-  // roster checks as the members are written.
+  // to them is the user's to allow. An editorial room uses an isolated thread
+  // without these tools. Its private reader remains closed everywhere else.
   async function guardTeam(exec, self) {
     const args = exec.arguments ?? {}
     const target = (ref) => {
@@ -329,7 +329,8 @@ export function install(rt) {
     }
     if (rt.isMain(bot.id)) throw new Error(`${bot.name} is a Main Bot, so it cannot be private`)
     if (dir === undefined) throw new Error(`${bot.name} needs a folder of its own to be private`)
-    if (Object.values(state.rooms).some(room => room.members.includes(bot.id))) throw new Error(`${bot.name} is in a group chat, where every member reads what is said. Remove it from its groups first`)
+    const ordinary = room => !(room.editionDesk?.reader === bot.id && bot.private && room.permission === 'read-only')
+    if (Object.values(state.rooms).some(room => room.members.includes(bot.id) && ordinary(room))) throw new Error(`${bot.name} is in a group chat, where every member reads what is said. Remove it from its groups first`)
     const clash = await privateClash(dir, { except: bot.id })
     if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${bot.name} cannot work there`)
     const keys = await spellings(dir)

@@ -6,6 +6,8 @@ import { open } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 
 const limit = 64 * 1024
+export const editionAudience = (connection, chat) => createHash('sha256')
+  .update(JSON.stringify(['wecom-edition-v1', connection, chat])).digest('hex')
 const day = ms => new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
 const validDay = text => typeof text === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(text)
   && Number.isFinite(Date.parse(text)) && day(Date.parse(text)) === text
@@ -38,7 +40,7 @@ export async function readEditions(cwd, connection, chat, now = Date.now()) {
     const { bytesRead } = await file.read(bytes, 0, bytes.length, 0)
     if (bytesRead !== stat.size) return
     const data = JSON.parse(bytes.toString('utf8', 0, bytesRead))
-    const audience = createHash('sha256').update(JSON.stringify(['wecom-edition-v1', connection, chat])).digest('hex')
+    const audience = editionAudience(connection, chat)
     if (data.version !== 1 || data.audience !== audience || !Array.isArray(data.issues)
       || data.issues.length < 1 || data.issues.length > 7) return
     const { from, topics: active, retired } = data.plan

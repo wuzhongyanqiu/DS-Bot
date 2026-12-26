@@ -66,8 +66,9 @@ export function install(rt) {
     ].filter(Boolean)
     return `- "${room.name}" — ${parts.join('; ')}`
   }
-  // Main Bots see every group; other Bots see the groups they are in.
-  const visibleRooms = self => Object.values(state.rooms).filter(room => rt.isMain(self) || room.members.includes(self))
+  // Only the owner's group UI opens an editorial room. Other sessions cannot
+  // use team tools to read, post to or administer it, including Main Bots.
+  const visibleRooms = self => Object.values(state.rooms).filter(room => !room.editionDesk && (rt.isMain(self) || room.members.includes(self)))
 
   rt.teamTools.push(defineTool({
     name: 'list_bots',

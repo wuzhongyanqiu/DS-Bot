@@ -324,6 +324,26 @@ test('unbound group mention replies unbound and records the chat; binding routes
   assert.deepEqual(s.prompts[0].content, [{ type: 'text', text: 'hello group' }])
 })
 
+test('an internal editorial room cannot be bound, receive an IM prompt or forward its lines through an old binding', async t => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  const room = s.rt.roomOf('r1')
+  room.editionDesk = { editor: 'a', reader: 'b' }
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  one.chats.g1 = { kind: 'group', title: 'G', at: 1 }
+  await s.rt.save()
+  await assert.rejects(s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'g1', target: { roomId: room.id } }), /ordinary group/)
+  one.chats.g1.target = { roomId: room.id }
+  s.rt.logRoom(room, { who: 'Writer', botId: 'b', text: 'internal only' })
+  await s.flush()
+  assert.equal(s.fake.sent.length, 0)
+  await gm(s, 'u1', 'Read the internal room')
+  assert.equal(s.prompts.length, 0)
+  assert.equal(s.fake.sent.some(answer => answer.text.includes('internal only')), false)
+})
+
 test('outbound: assistant text and member lines go out; hidden turns, user and system lines do not', async (t) => {
   const s = await start()
   t.after(s.stop)

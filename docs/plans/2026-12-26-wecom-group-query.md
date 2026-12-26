@@ -29,3 +29,11 @@ The version 1 file contains `audience` (the hex SHA-256 digest of UTF-8 `JSON.st
 The host validates the file on each authenticated mention. Ordinary questions can use a small current directory. For a reference to a report, Codex receives the selected issue, page ranges, recent column order and approved plan as data. Short column numbers are resolved against the actual issue, even if the order changes. A follow-up may reuse that same member's section selection during the existing 15-minute window. Missing issues require clarification. A scheduled lookup receives none of this data.
 
 Editorial requests omit the subscription tools. Changes to the shared publication still require a separate owner action. Explicit subscription requests continue to use the sender's own eight-character reference. This routing does not sandbox a full-access CLI. The operating-system permission considerations above still apply.
+
+## Internal editorial room
+
+After binding the public group, the owner may call the DS Bot channel endpoint `create-edition-room` with `editor` and `reader` Bot IDs, a unique `name` and a short `notice`. The editor uses local Codex. The reader must be the private local Codex Bot bound to that WeCom group. Only one such room is allowed for a reader. Creation does not send a greeting or create a reminder.
+
+Both identities have separate room sessions. The editor leads and both respond by default. An explicit mention selects one speaker. The input includes the notice, up to twelve recent room lines and confirmed report information. Private-chat briefs, attachments, execution environments, web search, subscription tools and team MCPs are excluded. The room has a separate read-only working directory. It cannot be bound to an IM chat or used as a publication target. The existing editor schedule and authenticated WeCom mention route continue independently.
+
+The owner can rename the room, edit its notice or change the reply mode. Membership, lead, directory and permissions are fixed. Delete the room before changing either member’s role in this pairing. Ordinary groups continue to reject private Bots.
