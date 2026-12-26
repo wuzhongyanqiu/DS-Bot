@@ -283,12 +283,19 @@ export function install(rt) {
   const sessionFor = (sessionId, args) => (rt.isBotSession(sessionId) ? sessionId
     : args?.roomId === undefined ? rt.chatOf(args?.toId) : rt.roomOf(args.roomId)?.sessions?.[args.toId])
 
+  // A maintenance reload can leave the existing queue alone. Only accept a
+  // recent operator timestamp from this process. A real restart still recovers
+  // every pending delivery, and new arrivals and interrupted turns are unaffected.
+  const reloadAt = rt.config?.deferQueuedOnReloadAt
+  const age = Number.isSafeInteger(reloadAt) ? Date.now() - reloadAt : Infinity
+  const defer = age >= 0 && age <= 600_000 && age < process.uptime() * 1000
+
   // A hard stop keeps the inbox, which the Session runs once it wakes; only what DSH
   // cancelled is sent again. The notes stay queued until a turn takes the messages
   // up, so a send that fails here, or a Session that cannot be opened, leaves them
   // for the next start instead of losing them.
   async function resendQueued(sessionId, list) {
-    const fresh = list.filter(item => rt.botOf(item.args?.toId) !== undefined
+    const fresh = list.filter(item => !(defer && item.at <= reloadAt) && rt.botOf(item.args?.toId) !== undefined
       && sessionFor(sessionId, item.args) !== undefined && taken?.has(item.args.exchangeId) !== true)
     if (fresh.length === 0) return
     const target = sessionFor(sessionId, fresh[0].args)

@@ -33,7 +33,7 @@ const started = new Map()
 
 // The durable logs DSH keeps, by Session: what a Session's turns did and said.
 // `inspect` stands in for DSH reading that log, when a test cannot read it.
-async function start(home, logs, inspect) {
+async function start(home, logs, inspect, config = {}) {
   const ctx = fakeContext()
   const agents = new Map()
   const agentOf = (sessionId) => {
@@ -60,7 +60,7 @@ async function start(home, logs, inspect) {
   let route
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (options) => { route = options; return register(options) }
-  rt = createRuntime(ctx, { home })
+  rt = createRuntime(ctx, { home, ...config })
   let seq = 0
   const emit = (id, type, data) => {
     // A Session already resolved by the test stands in for the one DSH emits, so a
@@ -750,6 +750,32 @@ test('new deliveries before recovery do not overwrite the saved queue', async (t
   await settle(() => third.agentOf('b').calls.length === 2)
   assert.match(text(third.agentOf('b').calls[0]), /Task before shutdown$/)
   assert.match(text(third.agentOf('b').calls[1]), /Task before recovery$/)
+})
+
+test('maintenance reload retains old deliveries without replaying them and leaves later arrivals alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const home = freshHome(t)
+  const first = await start(home)
+  for (const message of ['Earlier', 'Later']) await first.tool('message_bot', { to: 'Writer', message, when: 'queue' }, 'a')
+  await first.stop()
+  const original = notes(home)
+  const now = Date.now()
+  original.queued.b[0].at = now - 5000
+  original.queued.b[1].at = now
+  writeFileSync(join(home, 'inflight.json'), JSON.stringify(original))
+
+  const second = await start(home, undefined, undefined, { deferQueuedOnReloadAt: now - 1 })
+  t.mock.timers.tick(3000)
+  await settle(() => second.agentOf('b').calls.length > 0)
+  await second.stop()
+  assert.equal(second.agentOf('b').calls.length, 1)
+  assert.match(text(second.agentOf('b').calls[0]), /Later$/)
+  assert.deepEqual(notes(home).queued.b, original.queued.b)
+
+  const third = await start(home, undefined, undefined, { deferQueuedOnReloadAt: now - 700_000 })
+  t.mock.timers.tick(3000)
+  await settle(() => third.agentOf('b').calls.length === 2)
+  assert.match(text(third.agentOf('b').calls[0]), /Earlier$/)
 })
 
 test('a resend that cannot open the Session keeps the whole queue for the next start', async (t) => {
