@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { reminderText } from '../schedules.js'
 import { createAutoSearchProvider } from '../../../web-search.js'
 import { querySchedules } from './query-schedules.js'
+import { editionQuestion, readEditions } from './edition-context.js'
 
 const validBot = (rt, bot) => bot?.private === true && ['read-only', 'danger-full-access'].includes(bot.permission)
   && !rt.isMain(bot.id) && !!bot.workDir && rt.engineOfBot(bot) === 'local-codex-cli'
@@ -64,7 +65,9 @@ export function createGroupQueries(rt, connections, sendText, translate) {
     // determines ownership of a subscription. Do not expose account ids to Codex.
     const member = createHash('sha256').update(JSON.stringify([conn.id, chat.key, sender.id])).digest('hex')
     const requestId = 'im:wecom:query:' + randomUUID()
-    pending.set(requestId, { conn, member, text })
+    const editions = await readEditions(rt.botOf(conn.botId).workDir, conn.id, chat.key)
+    if (!ready(conn) || chat.key !== conn.groupQuery.chatKey) return
+    pending.set(requestId, { conn, member, text, editions, chatKey: chat.key })
     try {
       await rt.sendUser({ sessionId: conn.botId, content: [{ type: 'text', text }], requestId, queueOnly: true })
     } catch (error) {
@@ -105,21 +108,28 @@ export function createGroupQueries(rt, connections, sendText, translate) {
     const jobs = waiting.get(sessionId) ?? []
     waiting.delete(sessionId)
     const bot = rt.botOf(conn.botId)
-    return jobs.filter(job => job.conn === conn && ready(conn)).map(({ member, text }) => {
-      const active = () => ready(conn) && rt.chatOf(conn.botId) === sessionId
+    return jobs.filter(job => job.conn === conn && ready(conn)).map(({ member, text, editions, chatKey }) => {
+      const active = () => ready(conn) && (!member || chatKey === conn.groupQuery.chatKey) && rt.chatOf(conn.botId) === sessionId
       const last = member && recent.get(member)
+      const previous = last && Date.now() - last.at < 900_000 ? last.exchange : undefined
+      const groupEdition = member && editionQuestion(editions, text, Date.now(), previous && last.edition)
       return {
         active, cwd: bot.workDir, permission: bot.permission, name: bot.name, instructions: bot.instructions,
-        question: text, previous: last && Date.now() - last.at < 900_000 ? last.exchange : undefined,
+        question: text, previous, groupEdition,
         failureMessage: translate('queryFailed'),
         search: rt.ctx.get?.('web')?.fetch ? async (query, signal) => {
           const result = await search.search({ query, maxResults: 8 }, signal)
           return { sources: result.sources.slice(0, 8) }
         } : undefined,
-        schedules: member ? querySchedules(rt, conn, member, text, active) : undefined,
+        schedules: member && !groupEdition?.editorial ? querySchedules(rt, conn, member, text, active) : undefined,
         async publish(answer) {
           if (!active()) return
-          if (member) recent.set(member, { at: Date.now(), exchange: [text.slice(0, 1200), answer.slice(0, 1200)] })
+          if (member) {
+            const edition = groupEdition?.matches?.length ? {
+              day: groupEdition.selectedIssue.day, numbers: groupEdition.matches.map(s => s.number),
+            } : undefined
+            recent.set(member, { at: Date.now(), exchange: [text.slice(0, 1200), answer.slice(0, 1200)], edition })
+          }
           const key = conn.groupQuery.chatKey
           await sendText(conn, { key, kind: 'group', title: conn.chats[key].title }, answer)
         },
