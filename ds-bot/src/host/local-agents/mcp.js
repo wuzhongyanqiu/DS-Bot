@@ -31,9 +31,7 @@ export class LoopbackMcp {
   // onCall(name, args) -> Promise<{text, isError}> runs while the adapter waits
   // for the DSH result; it resolves when the tool call settles.
   constructor(tools, onCall) {
-    this.token = randomBytes(32).toString('hex')
-    this.tools = tools
-    this.onCall = onCall
+    this.attach(tools, onCall)
     this.calls = new Map()
     this.server = createServer((request, response) => void this.serve(request, response).catch(() => {
       if (!response.headersSent) response.writeHead(500)
@@ -43,7 +41,14 @@ export class LoopbackMcp {
   }
 
   async listen() {
-    await new Promise((resolve, reject) => this.server.listen(0, '127.0.0.1', () => resolve()).once('error', reject))
+    this.token = randomBytes(32).toString('hex')
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject)
+      this.server.listen(0, '127.0.0.1', () => {
+        this.server.off('error', reject)
+        resolve()
+      })
+    })
     const { port } = this.server.address()
     this.url = `http://127.0.0.1:${port}/mcp`
     return this.url
@@ -54,6 +59,15 @@ export class LoopbackMcp {
   failAll(error) {
     for (const call of this.calls.values()) call.settle({ isError: true, text: error.message ?? String(error) })
     this.calls.clear()
+  }
+
+  attach(tools, onCall) {
+    this.binding = { tools, onCall }
+  }
+
+  detach() {
+    this.binding = undefined
+    this.failAll(new Error('the session is idle'))
   }
 
   close() {
@@ -69,7 +83,14 @@ export class LoopbackMcp {
       return
     }
     if (request.method !== 'POST') { response.writeHead(405); response.end(); return }
-    const body = await readBody(request)
+    // An old request may still be uploading when the next session attaches.
+    const owner = this.binding
+    const body = owner && await readBody(request)
+    if (!owner || owner !== this.binding || auth !== `Bearer ${this.token}` || !this.server.listening) {
+      response.writeHead(503)
+      response.end()
+      return
+    }
     let message
     try { message = JSON.parse(body) } catch { response.writeHead(400); response.end(); return }
     const messages = Array.isArray(message) ? message : [message]
@@ -93,7 +114,7 @@ export class LoopbackMcp {
       case 'ping':
         return { jsonrpc: '2.0', id, result: {} }
       case 'tools/list': {
-        const tools = (this.tools?.() ?? []).map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) }))
+        const tools = (this.binding?.tools?.() ?? []).map(tool => ({ name: tool.name, description: tool.description ?? '', inputSchema: flattenSchema(tool.parameters ?? { type: 'object', properties: {} }) }))
         this.noteMount()
         return { jsonrpc: '2.0', id, result: { tools } }
       }
@@ -163,7 +184,7 @@ export class LoopbackMcp {
     }, KEEPALIVE_MS)
     timer.unref?.()
     this.calls.set(callId, entry)
-    this.onCall({ name: params?.name, arguments: params?.arguments ?? {}, callId })
+    this.binding.onCall({ name: params?.name, arguments: params?.arguments ?? {}, callId })
       .then(entry.settle, error => entry.settle({ isError: true, text: error?.message ?? String(error) }))
   }
 }

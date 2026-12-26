@@ -335,6 +335,118 @@ test('codex app-server: thread per session, models from model/list', async (t) =
   assert.match(out.thinking, /▸/)
 })
 
+test('codex: a loaded thread dispatches once after idle eviction while a second session stays live', async t => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const run = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-codex-cli' })))
+  const messages = [user('m1', 'hello')]
+  await run('own', messages)
+  await run('group', messages)
+  const first = adapter.live.get('own')
+  const group = adapter.live.get('group')
+  assert.ok(first.engine === group.engine)
+  await adapter.closeLive(first, { idle: true })
+  const post = token => fetch(first.mcp.url, {
+    method: 'POST', headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'message_bot' } }),
+    signal: AbortSignal.timeout(2_000),
+  })
+  assert.equal((await post(first.mcp.token)).status, 503)
+  assert.equal((await post(group.mcp.token)).status, 401)
+  messages.push(user('m2', 'dispatch-mcp'))
+  const sent = await run('own', messages)
+  assert.equal(adapter.live.get('own').cliSessionId, first.cliSessionId)
+  first.engine.onNotice('thread/closed', { threadId: first.cliSessionId })
+  assert.equal(first.mcp.server.listening, true)
+  assert.deepEqual(sent.calls.map(call => call.name), ['message_bot'], sent.text)
+  const result = await run('own', [...messages, toolResult('m3', sent.calls[0].id, 'delivered')])
+  assert.equal(result.text, 'delivered')
+  assert.equal(result.finish.kind, 'stop')
+  assert.equal(group.pending.size, 0)
+  assert.equal(first.pending.size, 0)
+  assert.equal(first.mcp.mountCount, 1)
+  assert.equal(first.engine.child.killed, false)
+  await adapter.closeSession('own')
+  await adapter.closeSession('group')
+  assert.equal(first.mcp.server.listening, false)
+  assert.equal(group.mcp.server.listening, false)
+})
+
+test('codex: a changed thread and a restarted worker both retire old endpoints', async t => {
+  const records = {}
+  const adapter = makeAdapter({ records })
+  t.after(() => adapter.dispose())
+  const run = async (id, count) => {
+    const messages = Array.from({ length: count }, (_, i) => user(`m${i}`, 'hello'))
+    const result = await collect(adapter.stream(options(id, messages, { provider: 'local-codex-cli' })))
+    assert.equal(result.finish.kind, 'stop')
+    return adapter.live.get(id)
+  }
+  const first = await run('own', 1)
+  const group = await run('group', 1)
+  await adapter.closeSession('own')
+  records.duplicate = { ...records.own }
+  const duplicate = await run('duplicate', 2)
+  assert.notEqual(duplicate.cliSessionId, first.cliSessionId)
+  assert.equal(first.mcp.server.listening, true)
+  records.own.cliSessionId = 'another-thread'
+  const second = await run('own', 2)
+  assert.equal(first.mcp.server.listening, false)
+  assert.ok(first.mcp.token !== second.mcp.token)
+  await adapter.closeSession('own')
+  assert.equal(second.mcp.server.listening, true)
+  group.engine.child.kill()
+  await waitForDead(adapter, 'group')
+  assert.equal(second.mcp.server.listening, false)
+  assert.equal(group.mcp.server.listening, false)
+  const next = await run('own', 3)
+  assert.ok(second.mcp.token !== next.mcp.token)
+  assert.equal(next.mcp.server.listening, true)
+})
+
+test('codex: confirmed unload releases idle ports even with another session running', async t => {
+  const adapter = makeAdapter({ codexArgs: ['--unload'] })
+  t.after(() => adapter.dispose())
+  for (const id of ['one', 'two', 'other']) {
+    await collect(adapter.stream(options(id, [user('m', 'hello')], { provider: 'local-codex-cli' })))
+  }
+  const { engine } = adapter.live.get('other')
+  for (const id of ['one', 'two']) {
+    const { mcp } = adapter.live.get(id)
+    await adapter.closeSession(id)
+    await engine.idleMcp.get(id)?.released
+    assert.equal(mcp.server.listening, false)
+  }
+  assert.equal(engine.idleMcp.size, 0)
+  assert.equal(adapter.live.get('other').mcp.server.listening, true)
+})
+
+test('codex: a failed resume gives the replacement thread fresh MCP credentials', async t => {
+  const adapter = makeAdapter({ codexArgs: ['--forget-thread'] })
+  t.after(() => adapter.dispose())
+  const run = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-codex-cli' })))
+  const history = [user('m1', 'hello')]
+  await run('own', history)
+  await run('group', history)
+  const first = adapter.live.get('own')
+  const token = first.mcp.token
+  await adapter.closeSession('own')
+  const sent = await run('own', [...history, user('m2', 'dispatch-mcp')])
+  const next = adapter.live.get('own')
+  assert.notEqual(next.cliSessionId, first.cliSessionId)
+  assert.ok(token !== next.mcp.token)
+  assert.deepEqual(sent.calls.map(call => call.name), ['message_bot'], sent.text)
+})
+
+test('codex: inherited proxy exclusions survive alongside loopback addresses', async t => {
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  const provider = 'local-codex-cli'
+  adapter.engine(provider).engine.env = { NO_PROXY: 'one.example,localhost', no_proxy: 'two.example' }
+  const out = await collect(adapter.stream(options('own', [user('m1', 'check-proxy')], { provider })))
+  assert.match(out.text, /bypass-ok/)
+})
+
 // #1144: Codex 0.166 reads ThreadStartParams at the top level and the MCP servers from
 // `config`; keys it does not know are dropped silently. With the old snake_case shape
 // the team tools never registered and the permission preset never applied.
@@ -713,7 +825,7 @@ test('codex: a resume after the process exits still delivers the reply text', as
 })
 
 test('MCP: bad token gets 401, tools/list flattens schemas', async () => {
-  const mcp = new LoopbackMcp(() => [{ name: 'message_bot', description: 'd', parameters: { type: 'object', properties: { x: { anyOf: [{ type: 'string' }, { type: 'number' }] } }, required: ['x'] } }], async () => ({ text: 'done' }))
+  const mcp = new LoopbackMcp(() => [{ name: 'message_bot', description: 'd', parameters: { type: 'object', properties: { x: { anyOf: [{ type: 'string' }, { type: 'number' }] } }, required: ['x'] } }])
   await mcp.listen()
   const url = mcp.url
   const bad = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer wrong' }, body: '{}' })

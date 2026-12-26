@@ -55,7 +55,33 @@ async function elicitTurn(thread, turnId, text) {
   notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
 }
 
+async function dispatch(thread, turnId) {
+  const server = thread.params.config.mcp_servers.dsbot
+  const post = (method, params) => fetch(server.url, {
+    method: 'POST', headers: { ...server.http_headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(5_000),
+  })
+  let text
+  try {
+    const { result } = await (await post('tools/list')).json()
+    if (!result.tools.some(tool => tool.name === 'message_bot')) throw new Error('missing message_bot')
+    const response = await post('tools/call', { name: 'message_bot', arguments: { bot: 'Kai', text: 'ping' } })
+    const line = (await response.text()).split('\n').find(row => row.startsWith('data: ') && row.includes('"result"'))
+    text = JSON.parse(line.slice(6)).result.content[0].text
+  } catch (error) {
+    text = error.cause?.code ?? error.message
+  }
+  notice('item/completed', { threadId: thread.id, item: { type: 'agentMessage', text } })
+  notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+}
+
 function runTurn(thread, turnId, text, effort) {
+  if (text.includes('dispatch-mcp')) return void dispatch(thread, turnId)
+  if (text.includes('check-proxy')) {
+    const wanted = ['one.example', 'two.example', 'localhost', '127.0.0.1', '::1']
+    const bypass = [process.env.NO_PROXY, process.env.no_proxy]
+    text = bypass.every(value => wanted.every(host => value?.split(',').includes(host))) ? 'bypass-ok' : 'bypass-failed'
+  }
   if (/elicit \S+ \S+/.test(text)) return void elicitTurn(thread, turnId, text)
   // What the thread was opened with, for a test that checks the fields.
   if (text.includes('show-thread')) {
@@ -117,12 +143,22 @@ process.stdin.on('data', (chunk) => {
       }
       case 'thread/resume': {
         record('thread/resume', params)
+        if (process.argv.includes('--forget-thread')) { replyError(id, 'lost thread'); break }
         const extra = unknownField(params, THREAD_RESUME)
         if (extra !== undefined) { replyError(id, extra); break }
-        const thread = threads.get(params.threadId) ?? { id: params.threadId }
-        thread.params = params
+        // Loaded threads ignore overrides, including a replacement MCP endpoint.
+        const thread = threads.get(params.threadId) ?? { id: params.threadId, params }
         threads.set(thread.id, thread)
         reply(id, { thread: { id: params.threadId } })
+        break
+      }
+      case 'thread/unsubscribe': {
+        if (!process.argv.includes('--unload')) { fail(id, 'unsupported'); break }
+        threads.delete(params.threadId)
+        if (params.threadId === 'thr-1') {
+          notice('thread/closed', { threadId: params.threadId })
+          reply(id, { status: 'unsubscribed' })
+        } else reply(id, { status: 'notLoaded' })
         break
       }
       case 'thread/inject_items': reply(id, {}); break

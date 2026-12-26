@@ -233,8 +233,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     live.dead = true
     clearTimeout(live.idle)
     this.live.delete(live.sessionId)
+    const parked = idle && live.mcp && live.engine.parkMcp?.(live.sessionId, live.mcp)
     live.engine.forget?.(live.sessionId)
-    live.mcp?.close()
+    if (!parked) live.mcp?.close()
     if (idle) {
       // The CLI session survives on the agent side; the process leaves and the
       // next prompt resumes it.
@@ -294,15 +295,20 @@ export class LocalAgentAdapter extends LlmAdapter {
   // started it, so tools/list reads the latest one.
   async ensureMcp(live, tools) {
     live.tools = tools
-    if (live.mcp !== undefined) return live.mcp
-    const mcp = new LoopbackMcp(() => live.tools(), ({ name, arguments: args, callId }) => {
+    if (live.mcp?.server.listening) return live.mcp
+    const list = () => live.tools()
+    const onCall = ({ name, arguments: args, callId }) => {
       const dshCallId = `dsbot-${callId}`
       return new Promise((resolve) => {
         live.pending.set(dshCallId, { name, mcpCallId: callId, resolve })
         live.push({ type: 'call', name, args, dshCallId })
       })
-    })
-    await mcp.listen()
+    }
+    const parked = await live.engine?.takeMcp?.(live.sessionId, live.cliSessionId)
+    const mcp = parked ?? new LoopbackMcp(list, onCall)
+    if (parked) mcp.attach(list, onCall)
+    else await mcp.listen()
+    if (live.dead) mcp.close()
     live.mcp = mcp
     return mcp
   }

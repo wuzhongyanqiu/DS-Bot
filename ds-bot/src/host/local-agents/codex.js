@@ -7,6 +7,7 @@ import { toCodexInput } from './images.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
+const mcpConfig = mcp => ({ url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } })
 
 export class CodexEngine {
   constructor(route, engine, { findExecutable }) {
@@ -16,6 +17,7 @@ export class CodexEngine {
     this.child = undefined
     this.peer = undefined
     this.threads = new Map()
+    this.idleMcp = new Map()
   }
 
   threadFor(dshSessionId) {
@@ -47,8 +49,12 @@ export class CodexEngine {
   async initialize() {
     const bin = this.findExecutable(this.engine.command)
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    const env = cleanEnv(this.engine.env ?? {})
+    // Only Codex's local MCP traffic should bypass inherited HTTP proxies.
+    const bypass = [env.NO_PROXY, env.no_proxy, '127.0.0.1', 'localhost', '::1'].join(',').split(',').map(host => host.trim()).filter(Boolean)
+    env.NO_PROXY = env.no_proxy = [...new Set(bypass)].join(',')
     const child = spawnAgent(bin, this.engine.args ?? [], {
-      env: cleanEnv(this.engine.env ?? {}),
+      env,
       stdio: ['pipe', 'pipe', 'inherit'],
       windowsHide: true,
     })
@@ -60,6 +66,7 @@ export class CodexEngine {
       peer.close(new Error(`${this.engine.name} exited`))
       // A process close() let go of must not take the one that replaced it along.
       if (this.child !== child) return
+      this.closeMcp()
       this.child = undefined
       this.peer = undefined
       for (const thread of this.threads.values()) {
@@ -67,7 +74,9 @@ export class CodexEngine {
         thread.push({ type: 'error', error: new Error(`${this.engine.name} exited`) })
       }
     })
-    peer.notificationHandler = (method, params) => this.onNotice(method, params)
+    peer.notificationHandler = (method, params) => {
+      if (this.child === child) this.onNotice(method, params)
+    }
     peer.requestHandler = (method, params) => this.onRequest(method, params)
     await peer.request('initialize', { clientInfo: { name: 'ds-bot', title: null, version: '1' } }, { timeout: 30_000 })
     peer.notify('initialized', {})
@@ -77,6 +86,11 @@ export class CodexEngine {
   onNotice(method, params) {
     const thread = [...this.threads.values()].find(entry => entry.threadId === params?.threadId)
     switch (method) {
+      case 'thread/closed':
+        for (const [sessionId, parked] of this.idleMcp) {
+          if (parked.threadId === params?.threadId) this.dropMcp(sessionId, parked)
+        }
+        break
       case 'item/started':
       case 'item/completed': {
         const item = params?.item ?? {}
@@ -136,7 +150,13 @@ export class CodexEngine {
   async open(dshSessionId, { cwd, mcp, resumeId, mode, instructions, model }) {
     const peer = await this.ensure()
     const thread = this.threadFor(dshSessionId)
-    if (resumeId !== undefined) thread.threadId = resumeId
+    thread.mcp = mcp
+    if (resumeId !== undefined) {
+      // A duplicate saved id must never route this Bot to another Bot's tools.
+      const taken = [...this.threads.values()].some(other => other !== thread && !other.dead && other.threadId === resumeId)
+        || [...this.idleMcp.values()].some(parked => parked.threadId === resumeId)
+      thread.threadId = taken ? undefined : resumeId
+    }
     // Codex 0.166 reads `ThreadStartParams` from the top level and takes the MCP
     // servers from `config`; it drops unknown keys without a word. So the fields keep
     // their documented names: `sandbox`, `approvalPolicy`, and `config.mcp_servers`.
@@ -146,18 +166,26 @@ export class CodexEngine {
       cwd,
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: mcpConfig(mcp) } } } : {}),
     }
     thread.resumed = false
     if (thread.threadId !== undefined) {
       try {
         // thread/resume takes the same params, plus the thread id. The instructions it
         // was started with stay: they are not sent again here.
-        await peer.request('thread/resume', { threadId: thread.threadId, ...params }, { timeout: 30_000 })
+        const reply = await peer.request('thread/resume', { threadId: thread.threadId, ...params }, { timeout: 30_000 })
+        if (reply?.thread?.id !== undefined && reply.thread.id !== thread.threadId) throw new Error('Unexpected thread id')
         thread.resumed = true
         return thread
-      } catch {
+      } catch (error) {
+        if (thread.dead) throw error
         thread.threadId = undefined
+        // A new thread must not inherit a loaded thread's endpoint or bearer.
+        if (mcp !== undefined) {
+          mcp.close()
+          await mcp.listen()
+          params.config.mcp_servers[MCP_SERVER] = mcpConfig(mcp)
+        }
       }
     }
     const reply = await peer.request('thread/start', { ...params, ...(instructions ? { developerInstructions: instructions } : {}) }, { timeout: 60_000 })
@@ -194,6 +222,44 @@ export class CodexEngine {
     this.peer?.request('turn/interrupt', { threadId: thread.threadId, turnId: thread.turnId }, { timeout: 15_000 }).catch(() => {})
   }
 
+  // A shared app-server can retain a loaded thread and ignore new MCP
+  // settings on resume. Keep its listener inert until the same thread returns.
+  parkMcp(sessionId, mcp) {
+    const thread = this.threads.get(sessionId)
+    if (!thread?.threadId || thread.dead || thread.mcp !== mcp || !this.child || this.child.killed) return false
+    mcp.detach()
+    const parked = { threadId: thread.threadId, child: this.child, mcp }
+    this.idleMcp.set(sessionId, parked)
+    // Unsubscribing can leave the thread loaded. Retire its endpoint only
+    // after explicit confirmation, or when its process exits.
+    parked.released = this.peer.request('thread/unsubscribe', { threadId: thread.threadId }, { timeout: 5_000 })
+      .then(reply => { if (reply?.status === 'notLoaded') this.dropMcp(sessionId, parked) })
+      .catch(() => {})
+    return true
+  }
+
+  dropMcp(sessionId, parked) {
+    if (this.idleMcp.get(sessionId) !== parked) return
+    this.idleMcp.delete(sessionId)
+    parked.mcp.close()
+  }
+
+  async takeMcp(sessionId, threadId) {
+    const parked = this.idleMcp.get(sessionId)
+    if (!parked) return
+    await parked.released
+    if (this.idleMcp.get(sessionId) !== parked) return
+    this.idleMcp.delete(sessionId)
+    if (parked.threadId === threadId && this.child === parked.child && !this.child.killed) return parked.mcp
+    parked.mcp.close()
+  }
+
+  closeMcp() {
+    for (const { mcp } of this.idleMcp.values()) mcp.close()
+    this.idleMcp.clear()
+    for (const thread of this.threads.values()) thread.mcp?.close()
+  }
+
   // The adapter stopped reading this thread: a later open starts a new queue, or
   // the pump that waits on this one would swallow its first event.
   forget(dshSessionId) {
@@ -223,6 +289,7 @@ export class CodexEngine {
   }
 
   async close() {
+    this.closeMcp()
     const child = this.child
     this.child = undefined
     this.starting = undefined
