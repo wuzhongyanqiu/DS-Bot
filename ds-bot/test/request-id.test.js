@@ -202,33 +202,37 @@ test('a request whose delivery failed is not sent again', async (t) => {
   t.after(async () => { await stop(); cleanup(home) })
 
   const writer = agentOf('b')
-  const steer = writer.steer
-  writer.steer = () => { throw new Error('dsh is down') }
+  const followup = writer.followup
+  writer.followup = () => { throw new Error('dsh is down') }
   await assert.rejects(tool('message_bot', { to: 'Writer', message: 'do the thing', request_id: 'r-1' }, 'a'), /dsh is down/)
-  writer.steer = steer
+  writer.followup = followup
   // The outcome of that admission is not known, so it is not sent again.
   await assert.rejects(tool('message_bot', { to: 'Writer', message: 'do the thing', request_id: 'r-1' }, 'a'), /outcome of request_id "r-1" is not known/)
   assert.equal(writer.calls.length, 0)
 })
 
-test('a request with an id takes in the message before it, and a repeat merges nothing', async (t) => {
+test('distinct request IDs keep their own turns even when the recipient has not read them', async (t) => {
   const home = tempHome()
   const { agentOf, emit, tool, stop } = await boot(home, team())
   t.after(async () => { await stop(); cleanup(home) })
 
   const writer = agentOf('b')
-  writer.steer = (message) => { writer.calls.push(['steer', message]); writer.inbox.nextStep.push(message) }
+  writer.followup = (message) => { writer.calls.push(['followup', message]); writer.inbox.nextTurn.push(message) }
   emit('b', 'turn/start', { turn: 1 })
 
   const first = await tool('message_bot', { to: 'Writer', message: 'task 1', request_id: 'r-1' }, 'a')
-  const second = await tool('message_bot', { to: 'Writer', message: 'task 2', request_id: 'r-2' }, 'a')
-  assert.match(second, /had not read your earlier message yet/)
-  assert.equal(writer.inbox.nextStep.length, 1)
+  const second = await tool('message_bot', { to: 'Writer', message: 'task 2', when: 'now', request_id: 'r-2' }, 'a')
+  assert.match(second, /^Queued for Writer/)
+  assert.equal(writer.inbox.nextTurn.length, 2)
+  assert.notEqual(writer.inbox.nextTurn[0].source.exchangeId, writer.inbox.nextTurn[1].source.exchangeId)
 
   const again = await tool('message_bot', { to: 'Writer', message: 'task 1', request_id: 'r-1' }, 'a')
   assert.equal(again, first)
-  assert.equal(writer.inbox.nextStep.length, 1)
-  assert.equal(writer.inbox.nextStep[0].source.exchangeId, writer.calls[0][1].source.exchangeId)
+  assert.equal(writer.inbox.nextTurn.length, 2)
+  await tool('message_bot', { to: 'Writer', message: 'urgent correction', when: 'now' }, 'a')
+  assert.equal(writer.calls.at(-1)[0], 'steer')
+  assert.equal(writer.inbox.nextTurn.length, 2)
+  assert.equal(writer.inbox.nextTurn[0].source.exchangeId, writer.calls[0][1].source.exchangeId)
 })
 
 test('a request with an id that queues, or that answers the user, goes out once', async (t) => {

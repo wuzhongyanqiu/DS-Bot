@@ -115,7 +115,7 @@ export function install(rt) {
     for (const [message, steered] of [...(agent.inbox?.nextStep ?? []).map(message => [message, true]), ...(agent.inbox?.nextTurn ?? []).map(message => [message, false])]) {
       const source = message.source
       if (source?.kind === SOURCE_KIND && source.role === 'request' && source.senderSessionId === senderId
-        && (source.audience === 'user') === toUser && !source.deferred && !source.resumed) return { message, steered }
+        && (source.audience === 'user') === toUser && !source.independent && !source.deferred && !source.resumed) return { message, steered }
     }
     return undefined
   }
@@ -156,19 +156,19 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'message_bot',
-    description: 'Send a message to another Bot on the team. If that Bot is working, it reads your message at its next step and can change course, then answers once that work is done; if it is idle, it starts on it right away. Its reply arrives later as a new message to you; with reply_to "user" it answers the user in its own chat instead. In a group chat it reaches only members of that group, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
+    description: 'Send a message to another Bot on the team. Give each independent task its own request_id so it gets a separate answer. An unnamed message can redirect work in progress. Its reply arrives later as a new message to you; with reply_to "user" it answers the user in its own chat instead. In a group chat it reaches only members of that group, as writing "@Name" there does. With request_id you name the request yourself: a repeat of that name with the same message is not sent again, but gives the receipt of the first call back.',
     parameters: {
       to: { type: 'string', required: true, description: 'Exact Bot name from list_bots' },
       message: { type: 'string', required: true, description: 'Self-contained message; the other Bot cannot see this conversation' },
       reply_to: {
         type: 'string',
-        enum: ['me', 'user'],
-        description: '"me" (default): the reply comes back to you and the user does not see it. "user": the Bot answers the user in its own chat, where the user reads it, and nothing comes back to you. Use "user" whenever the user wants to hear from that Bot directly or asks Bots to say something in their own chats.',
+        enum: ['me', 'user', 'result'],
+        description: '"me" (default): the reply comes back to you and the user does not see it. "user": the Bot answers the user in its own chat, where the user reads it, and nothing comes back to you. "result": send one completed item back to the Bot that directly assigned you a multi-item task. Give each item its own request_id. Keep working and return only the last item in your final answer.',
       },
       when: {
         type: 'string',
         enum: ['now', 'queue'],
-        description: '"now" (default): a working Bot reads your message at its next step, between its current actions, and answers once its current work is done; use it for questions, information it needs, corrections and warnings. "queue": it reads your message only after its current work is done, as a separate task; use it only for a new task unrelated to what it is doing now. With reply_to "user" the message always queues.',
+        description: 'Named tasks and replies to the user always get their own turn. For an unnamed message, "now" (default) steers ongoing work at the next step. Use it for corrections or warnings. "queue" waits for the current work to finish.',
       },
       request_id: {
         type: 'string',
@@ -188,15 +188,22 @@ export function install(rt) {
       if (name.length > NAME_MAX) return `The request_id is ${name.length} characters long; a request name is at most ${NAME_MAX}.`
       const text = absoluteLinks(String(args.message), rt.sessionFolder?.(exec.agent?.session ?? exec.agent))
       const room = rt.roomOf(rt.groupOwners.get(exec.agent?.id)?.roomId)
+      const itemFor = args.reply_to === 'result' ? worksOf(exec)[0] : undefined
+      const isRequester = () => {
+        const work = state.works?.[itemFor]
+        return room === undefined && itemFor !== undefined && worksOf(exec)[0] === itemFor
+          && work?.to === sender.id && work.from === target.id && !work.parent && !work.fromRoom
+      }
+      if (args.reply_to === 'result' && !isRequester()) refuse('Only the direct requester of your current private task can receive an item result.')
       // The request the caller named: it is admitted once, and a repeat of it is not sent again.
       const request = name === '' ? undefined : rt.requestIdentity({
         caller: sender.id,
-        context: room === undefined ? 'chat' : `room:${room.id}`,
+        context: itemFor ? `result:${itemFor}` : room === undefined ? 'chat' : `room:${room.id}`,
         name,
         payload: {
           to: target.id,
           message: String(args.message ?? '').replace(/\r\n?/g, '\n').trim(),
-          reply_to: args.reply_to === 'user' ? 'user' : 'me',
+          reply_to: args.reply_to ?? 'me',
           when: args.when === 'queue' ? 'queue' : 'now',
         },
       })
@@ -212,6 +219,18 @@ export function install(rt) {
       if (request !== undefined) {
         const seen = await rt.knownRequest(request)
         if (seen !== undefined) return answer(seen)
+      }
+      if (itemFor !== undefined) {
+        if (request === undefined) refuse('Give each completed item its own request_id.')
+        return answer(await rt.admitRequest(request, async () => {
+          const long = await rt.attachLong(text, `Result from ${sender.name}.txt`)
+          if (long === undefined) { request.unsent = true; return tooLong(text) }
+          if (!isRequester()) { request.unsent = true; return 'Not sent. The requester is no longer waiting for this task.' }
+          // Only the final answer may carry replyTo. Recovery treats it as
+          // proof that the entire assignment has already been settled.
+          await rt.deliver({ fromId: sender.id, toId: target.id, role: 'reply', itemFor, text: long.text, files: long.files, length: long.length })
+          return `Sent this result to ${target.name}. Continue the remaining items. Omit this item from your final answer.`
+        }))
       }
       if (room !== undefined) {
         const refusal = groupRefusal(room, sender, target)
@@ -236,9 +255,10 @@ export function install(rt) {
         const chat = rt.chatOf(target.id)
         const agent = await rt.resolveAgent(chat)
         const status = rt.statusOf(target.id)
-        // A request it has not read yet, sent for the same work, takes this one in, so
-        // messages to a Bot that cannot read them do not pile up.
-        const earlier = unreadRequest(agent, sender.id, toUser)
+        // A named assignment needs its own turn, even for a busy recipient.
+        // A steer would extend the current turn and hold back its finished answer.
+        const independent = request !== undefined
+        const earlier = independent ? undefined : unreadRequest(agent, sender.id, toUser)
         const joinable = earlier !== undefined && (toUser || rt.sameWork(earlier.message.source.exchangeId, work))
         const before = joinable ? bodyOf(earlier.message) : undefined
         let long = await rt.attachLong(before ? `${before.text}\n\n${text}` : text, `Message from ${sender.name}.txt`)
@@ -248,12 +268,12 @@ export function install(rt) {
         const joins = before !== undefined && agent.inbox?.remove?.(earlier.message.id) === true
         if (before !== undefined && !joins) long = await rt.attachLong(text, `Message from ${sender.name}.txt`) ?? long
         const working = rt.live.get(chat)?.turn !== undefined
-        const steer = (args.when !== 'queue' && !toUser) || (joins && earlier.steered)
+        const steer = (!independent && args.when !== 'queue' && !toUser) || (joins && earlier.steered)
         const exchangeId = joins ? earlier.message.source.exchangeId : randomUUID()
         if (joins) rt.forgetDelivery?.(exchangeId)
         else if (!toUser) rt.openWork(exchangeId, { from: sender.id, to: target.id, parent: work })
         try {
-          await rt.deliver({ fromId: sender.id, toId: target.id, text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, exchangeId, ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
+          await rt.deliver({ fromId: sender.id, toId: target.id, text: long.text, files: [...long.files, ...(joins ? before.files : [])], length: long.length, role: 'request', steer, exchangeId, independent, ...(joins ? { merged: true } : {}), ...(toUser ? { audience: 'user' } : {}) })
         } catch (error) {
           // The delivery stays noted for the next start while its Bot exists
           // (resume.js), and the resent request still answers up the tree, so the

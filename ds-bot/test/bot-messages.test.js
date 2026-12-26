@@ -558,6 +558,108 @@ const worksIn = async ({ call, home }) => {
   return JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works ?? {}
 }
 
+test('a busy worker returns the first answer before starting its three named follow-ups', async (t) => {
+  const team = await start(threeBots())
+  t.after(team.stop)
+  const { agents, agentOf, emit, tool } = team
+  const worker = agentOf('b')
+  worker.followup = message => worker.inbox.nextTurn.push(message)
+  const send = i => tool('message_bot', { to: 'Writer', message: 'job ' + i, request_id: 'job-' + i, when: 'now' }, 'a')
+  await send(1)
+  for (let i = 1; i <= 4; i++) {
+    const next = worker.inbox.nextTurn.shift()
+    assert.equal(textOf(next.content), '[Message from Chief]\njob ' + i)
+    emit('b', 'turn/start', { turn: i })
+    emit('b', 'user/message', next)
+    if (i === 1) {
+      for (const job of [2, 3, 4]) await send(job)
+      assert.equal(worker.inbox.nextStep.length, 0)
+    }
+    assert.equal(worker.inbox.nextTurn.length, 4 - i)
+    emit('b', 'assistant/message', assistantText('done ' + i))
+    emit('b', 'turn/end', { turn: i, reason: { kind: 'completed' } })
+    await settled(() => callsOf(agents, 'a').length === i)
+    const delivered = callsOf(agents, 'a').at(-1)[1]
+    assert.equal(delivered.source.replyTo, next.source.exchangeId)
+    assert.equal(textOf(delivered.content), '[Reply from Writer]\ndone ' + i)
+  }
+  assert.equal(callsOf(agents, 'a').length, 4)
+  assert.deepEqual(await worksIn(team), {})
+})
+
+test('four independent assignments reach the user-facing chat in completion order', async (t) => {
+  const seed = threeBots()
+  for (const id of ['d', 'e']) seed.bots[id] = { id, name: id, role: 'Check', sessionId: id, createdAt: 4 }
+  const team = await start(seed)
+  t.after(team.stop)
+  const { agents, emit, tool } = team
+  const { take, end, userTurn } = turnTaker(agents, emit)
+  const ids = ['b', 'c', 'd', 'e']
+  const exchanges = new Map()
+  userTurn('a', 'send each result as it is ready')
+  for (const id of ids) {
+    await tool('message_bot', { to: seed.bots[id].name, message: 'check ' + id, request_id: 'task-' + id }, 'a')
+    exchanges.set(id, take(id).source.exchangeId)
+  }
+  end('a')
+  const order = ['d', 'b', 'e', 'c']
+  for (const [i, id] of order.entries()) {
+    end(id, 'result ' + id)
+    await settled(() => callsOf(agents, 'a').length === i + 1)
+    assert.equal(callsOf(agents, 'a').length, i + 1)
+    const reply = take('a')
+    assert.equal(reply.source.replyTo, exchanges.get(id))
+    assert.ok(textOf(reply.content).endsWith('result ' + id))
+    assert.equal(Object.keys(await worksIn(team)).length, 3 - i)
+    end('a', 'user result ' + id)
+  }
+})
+
+test('a worker reports individual results without closing the assignment or asking for a reply', async (t) => {
+  const team = await start(threeBots())
+  t.after(team.stop)
+  const { agents, emit, tool } = team
+  const { take, end, userTurn } = turnTaker(agents, emit)
+  userTurn('a', 'report four items separately')
+  await tool('message_bot', { to: 'Writer', message: 'four items', request_id: 'work' }, 'a')
+  end('a')
+  const work = take('b').source.exchangeId
+  const result = { to: 'Chief', message: 'part 1', reply_to: 'result', request_id: 'first' }
+  await assert.rejects(tool('message_bot', { ...result, to: 'Tester' }, 'b'), /requester/)
+  await assert.rejects(tool('message_bot', { to: 'Chief', message: 'item', reply_to: 'result' }, 'b'), /request_id/)
+  for (let i = 1; i <= 3; i++) {
+    const args = { ...result, message: 'part ' + i, request_id: 'item-' + i }
+    const receipt = await tool('message_bot', args, 'b')
+    assert.equal(await tool('message_bot', args, 'b'), receipt)
+    await assert.rejects(tool('message_bot', { ...args, message: 'changed item' }, 'b'), /already used/)
+    assert.equal(callsOf(agents, 'a').length, i)
+    const sent = take('a')
+    assert.equal(sent.source.role, 'reply')
+    assert.equal(sent.source.itemFor, work)
+    assert.equal(sent.source.replyTo, undefined, 'a restart must not count an item as the final answer')
+    assert.ok(textOf(sent.content).endsWith(args.message))
+    end('a', 'user result ' + i)
+    assert.deepEqual(Object.keys(await worksIn(team)), [work])
+  }
+  end('b', 'part 4')
+  await settled(() => callsOf(agents, 'a').length === 4)
+  const last = take('a')
+  assert.equal(last.source.replyTo, work)
+  assert.equal(textOf(last.content), '[Reply from Writer]\npart 4')
+  assert.equal(callsOf(agents, 'b').length, 1)
+  assert.deepEqual(await worksIn(team), {})
+  await assert.rejects(tool('message_bot', result, 'b'), /requester/)
+  end('a')
+  await tool('message_bot', { to: 'Writer', message: 'another batch', request_id: 'second-batch' }, 'a')
+  const other = take('b').source.exchangeId
+  await tool('message_bot', { ...result, request_id: 'item-1' }, 'b')
+  assert.equal(callsOf(agents, 'a').length, 5)
+  assert.equal(take('a').source.itemFor, other)
+  end('a')
+  end('b', 'done')
+  await settled(() => callsOf(agents, 'a').length === 6)
+})
+
 // Chief asks Writer, which hands part of it on to Tester.
 async function handedOn({ agents, emit, tool }) {
   const turns = turnTaker(agents, emit)
