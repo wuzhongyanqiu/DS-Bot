@@ -465,6 +465,26 @@ test('a joined request never claims the next turn', () => {
   assert.deepEqual(rt.state.exchangeTurns, {})
 })
 
+test('a schedule change stays out of the room inbox even beside a reminder', () => {
+  const { rt, emit } = turnsHost()
+  rt.roomOf = id => id === 'room' ? { id } : undefined
+  const send = text => emit('room', 'user/message', { source: { kind: 'schedule' }, content: textBlock(text) })
+  send('[SCHEDULE CHANGE]\nTask edited')
+  send('[SCHEDULE REMINDER BATCH]\nreminders_json: [{"reminder_prompt":"Daily standup"}]')
+  assert.deepEqual(rt.roomInbox.get('room'), [{ text: '[Scheduled task] Daily standup' }])
+})
+
+test('a schedule change cannot claim a turn before a Bot request', () => {
+  const { rt, emit, delivered } = turnsHost()
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: textBlock('[SCHEDULE CHANGE]\nTask edited'), source: { kind: 'schedule' } })
+  emit('b', 'user/message', { content: textBlock('[Message from Chief]\ntask'), source: replySource('request') })
+  assert.deepEqual(rt.state.exchangeTurns.b, [1])
+  emit('b', 'assistant/message', assistantText('answer'))
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  assert.deepEqual(delivered.map(job => [job.toId, job.replyTo, job.text]), [['a', 'x1', 'answer']])
+})
+
 test('a schedule-started turn stays visible when a request joins', () => {
   const { rt, emit, delivered } = turnsHost()
   emit('b', 'turn/start', { turn: 1 })

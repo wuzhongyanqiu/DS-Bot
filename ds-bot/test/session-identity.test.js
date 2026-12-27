@@ -136,6 +136,23 @@ test('an image in a Bot chat is read for that chat, and the chat gets the readin
   assert.match(bench.requests[1].messages[0].content[0].text, /A red triangle\./)
 })
 
+test('a schedule change alone never calls the group, and real input still relays', async t => {
+  const { ctx, bench, stop } = start()
+  t.after(stop)
+  const scheduled = text => ({ ...userText(text), source: { kind: 'schedule' } })
+  const notice = scheduled('  [SCHEDULE CHANGE]\r\nTask edited')
+  const reminder = scheduled('[SCHEDULE REMINDER]\nreminder_prompt_json: "[SCHEDULE CHANGE] report"')
+  const calls = async messages => {
+    const chunks = await drain(ctx.llm.stream({ provider: 'deepseek', model: 'v4', sessionId: 'r1', messages, tools: [{ name: 'group_relay' }] }))
+    return chunks.filter(chunk => chunk.type === 'tool-call-delta' && chunk.name === 'group_relay').length
+  }
+  assert.equal(await calls([notice]), 0)
+  assert.equal(await calls([reminder, notice]), 1)
+  assert.equal(await calls([notice, userText('[SCHEDULE CHANGE]')]), 1)
+  assert.equal(await calls([scheduled('[SCHEDULE CHANGE]ing the plan')]), 1)
+  assert.equal(bench.requests.length, 0)
+})
+
 test('an image in a group is read for the group, and the group still relays its own rounds', async (t) => {
   const { ctx, rt, bench, stop } = start()
   t.after(stop)

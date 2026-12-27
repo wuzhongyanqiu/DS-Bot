@@ -25413,6 +25413,14 @@ function stackReplies(replies) {
   return items;
 }
 
+// src/shared/schedule.js
+function isScheduleChange(message) {
+  if (message?.source?.kind !== "schedule") return false;
+  const { content } = message;
+  const text = Array.isArray(content) ? content.filter((block) => block?.type === "text").map((block) => block.text).join("\n") : String(content ?? "");
+  return /^\[SCHEDULE CHANGE\](?:\r?\n|$)/.test(text.trimStart());
+}
+
 // src/client/fold.js
 var import_react29 = require("react");
 var FOLD_AT = { chars: 1500, lines: 25 };
@@ -26803,6 +26811,7 @@ function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnClock, us
       });
     }
     if (source.kind === "schedule") {
+      if (isScheduleChange(data)) return null;
       const prompts = reminderPrompts(contentText(data.content));
       return (0, import_react32.createElement)("div", { className: "bt-event" }, prompts.length > 0 ? t("Scheduled task: {text}", { text: prompts.join(" · ").slice(0, 80) }) : t("Routine started"));
     }

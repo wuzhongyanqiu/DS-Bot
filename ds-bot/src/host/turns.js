@@ -10,6 +10,7 @@ import { absoluteLinks } from './links.js'
 import { splitRef, textOf, visibleText } from './text.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { reminderText } from './schedules.js'
+import { isScheduleChange } from '../shared/schedule.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card).
@@ -823,6 +824,7 @@ export function install(rt) {
         }
         break
       case 'user/message': {
+        if (isScheduleChange(event.data)) break
         const source = event.data?.source
         if (source?.kind === 'subagent-settled' || source?.kind === 'agent-message') {
           if (typeof source.senderSessionId === 'string') {

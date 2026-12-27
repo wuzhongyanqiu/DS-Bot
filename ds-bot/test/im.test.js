@@ -189,6 +189,8 @@ test('a WeCom query group pairs the approved chat, not a personal sender, and ne
   s.emitEvent('b', 'user/message', scheduled)
   assert.deepEqual(s.rt.groupQueries.take('b'), [])
   conn.groupQuery.tasks[ref] = { topic: 'Official announcements' }
+  s.emitEvent('b', 'user/message', { source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nWeCom public query ' + ref }] })
+  assert.deepEqual(s.rt.groupQueries.take('b'), [])
   s.emitEvent('b', 'user/message', scheduled)
   const [due] = s.rt.groupQueries.take('b')
   assert.equal(due.question, 'Official announcements')

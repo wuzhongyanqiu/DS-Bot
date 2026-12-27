@@ -170,7 +170,8 @@ test('roomItems turns a group Session into speaker-attributed items, oldest firs
     { seq: 5, time: 21, type: 'user/message', data: { source: { kind: 'bot', role: 'post', senderSessionId: 'b2', senderName: 'Writer', logged: 7 }, content: [{ type: 'text', text: '[Group post from Writer]\nlogged' }] } },
     { seq: 6, time: 22, type: 'user/message', data: { source: { kind: 'bot', role: 'post', senderSessionId: 'b2', senderName: 'Writer', done: true }, content: [{ type: 'text', text: 'done' }] } },
     { seq: 7, time: 23, type: 'user/message', data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: 'reminder_prompt_json: "Daily standup"' }] } },
-    relayCall(8, 'r2'),
+    { seq: 8, time: 24, type: 'user/message', data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nTask edited' }] } },
+    relayCall(9, 'r2'),
   ]
   const { items, open } = roomItems(events)
   assert.deepEqual(items, [

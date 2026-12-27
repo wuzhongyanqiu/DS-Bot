@@ -2,6 +2,7 @@
 // sender's other chats. No sender is added to the normal direct-message list.
 import { createHash, randomUUID } from 'node:crypto'
 import { reminderText } from '../schedules.js'
+import { isScheduleChange } from '../../shared/schedule.js'
 import { createAutoSearchProvider } from '../../../web-search.js'
 import { querySchedules } from './query-schedules.js'
 import { editionQuestion, readEditions } from './edition-context.js'
@@ -96,6 +97,7 @@ export function createGroupQueries(rt, connections, sendText, translate) {
       pending.delete(source.rpcId)
       jobs.push(request)
     } else if (source?.kind === 'schedule') {
+      if (isScheduleChange(event.data)) return
       const raw = Array.isArray(content) ? content.map(block => block.text ?? '').join('\n') : String(content ?? '')
       for (const line of reminderText(raw).split('\n')) {
         const ref = /^(?:\[Scheduled task\] )?WeCom public query ([a-f0-9-]{36})$/.exec(line)?.[1]

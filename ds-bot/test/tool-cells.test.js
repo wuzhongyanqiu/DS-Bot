@@ -849,6 +849,21 @@ test('PTC secret and question cards show at their sub-calls and act on their own
   assert.equal(shown(program([call('ask_user', 'call-1-2:ptc:1')]), { roster: team() }), '')
 })
 
+test('a schedule change draws no routine start, even though reminders share its source', () => {
+  const draw = content => expand(TriggerCell({
+    node: { data: { source: { kind: 'schedule' }, turn: 2, content: text$(content) } },
+    sessionId: 'room',
+    useRoster: select => select(team()),
+    useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}),
+    useUi: select => select({}),
+    actions: {},
+  }))
+  assert.ok(emptied(draw('[SCHEDULE CHANGE]\nTask edited')))
+  assert.match(text(draw('[SCHEDULE REMINDER]\nreminder_prompt_json: "[SCHEDULE CHANGE] report"')), /Scheduled task: \[SCHEDULE CHANGE\] report/)
+  assert.match(text(draw('routine')), /Routine started/)
+})
+
 // #133: a DSH goal round showed its raw <goal_round> prompt as an event line.
 test('a goal round draws nothing, while another unknown trigger keeps its event line', () => {
   const trigger = source => expand(TriggerCell({
