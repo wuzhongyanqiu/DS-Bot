@@ -24,6 +24,7 @@ import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointTail, che
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, splitRef, textOf } from './text.js'
 import { viaOf } from '../shared/im-platforms.js'
+import { isScheduleChange } from '../shared/schedule.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
 // An ask_user card as the user saw it. The user's reply is often just an option label,
@@ -874,11 +875,11 @@ export function install(rt) {
       const kind = message.source?.kind
       // DSH's notice of a folder change is about the Session it was queued in; the part
       // that goes on has its own folder, which its handoff names.
-      if (kind === 'working-directory') continue
+      if (kind === 'working-directory' || isScheduleChange(message)) continue
       const exchangeId = message.source?.exchangeId
       if (exchangeId !== undefined && pending.some(queued => queued.source?.exchangeId === exchangeId)) continue
       const copy = createUserMessage({ content: message.content, ...(message.source ? { source: message.source } : {}) })
-      if (kind === 'user' || kind === SOURCE_KIND || kind === REPLY_KIND) agent.followup(copy)
+      if (inboxTargetOf(message) === 'next-turn') agent.followup(copy)
       else agent.inject(copy)
       pending.push(copy)
     }
@@ -892,7 +893,12 @@ export function install(rt) {
   const noteInfo = (template, ...args) => { try { ctx.logger.info(template, ...args) } catch {} }
 
   // A message's inbox boundary, the same one forward() delivers it to.
-  const inboxTargetOf = message => (message.source?.kind === 'user' || message.source?.kind === SOURCE_KIND || message.source?.kind === REPLY_KIND ? 'next-turn' : 'next-step')
+  const inboxTargetOf = (message) => {
+    const kind = message.source?.kind
+    // DSH delivers due reminders as followups, but injects edits as context only.
+    if (kind === 'schedule') return isScheduleChange(message) ? 'next-step' : 'next-turn'
+    return kind === 'user' || kind === SOURCE_KIND || kind === REPLY_KIND ? 'next-turn' : 'next-step'
+  }
 
   // Input a switch could not hand on goes back into the part's own durable inbox, in
   // order: input followup would deliver waits for the next turn, the rest waits for
@@ -913,8 +919,10 @@ export function install(rt) {
   // a turn that starts during unload would run without DS Bot's hooks.
   const wake = (agent) => {
     const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+    // A restored edit must neither start a turn nor take the wake from a reminder.
+    const kept = pending.filter(message => !isScheduleChange(message))
     for (const message of pending) agent.inbox.remove(message.id)
-    pending.forEach((message, index) => agent.send(message, inboxTargetOf(message), index === 0))
+    kept.forEach((message, index) => agent.send(message, inboxTargetOf(message), index === 0))
   }
 
   // A switch that lost its move or its input to a failure leaves its part marked in

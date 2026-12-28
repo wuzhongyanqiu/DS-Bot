@@ -340,6 +340,54 @@ test('a marked part that stayed current is woken for its kept input, once, in or
   assert.deepEqual(second.state().switching, {})
 })
 
+const scheduled = (id, body) => ({ ...said(id, body), source: { kind: 'schedule' } })
+const change = id => scheduled(id, '[SCHEDULE CHANGE]\nTask edited')
+const reminder = () => scheduled('due', '[SCHEDULE REMINDER]\nreminder_prompt_json: "[SCHEDULE CHANGE] report"')
+
+test('an earlier part forwards a due reminder as a followup but leaves schedule edits behind', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  host.rt.state.switching.old = { botId: 'b' }
+  host.agentOf('old').inbox.nextStep.push(change('edit'))
+  host.agentOf('old').inbox.nextTurn.push(reminder(), said('user', '[SCHEDULE CHANGE]'))
+  await host.rt.heldBack()
+  assert.deepEqual(host.agentOf('b').calls.map(([kind, message]) => [kind, text(message)]), [
+    ['followup', text(reminder())],
+    ['followup', '[SCHEDULE CHANGE]'],
+  ])
+  assert.deepEqual(inboxTexts(host.agentOf('old')), [])
+  assert.deepEqual(host.archived, [['old', { stopActivity: true }]])
+})
+
+test('schedule edits cannot take the wake from the first real message during recovery', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  host.rt.state.switching.b = { botId: 'b' }
+  const agent = host.agentOf('b')
+  agent.inbox.nextStep.push(change('edit1'), change('edit2'))
+  agent.inbox.nextTurn.push(reminder(), said('user', 'Still there?'))
+  await host.rt.heldBack()
+  await host.rt.heldBack()
+  assert.deepEqual(agent.calls.map(([kind, message, target, wakeup]) => [kind, message.id, target, wakeup]), [
+    ['send', 'due', 'next-turn', true],
+    ['send', 'user', 'next-turn', false],
+  ])
+  assert.deepEqual(inboxTexts(agent), [text(reminder()), 'Still there?'])
+})
+
+test('a part holding only schedule edits clears them without waking on restart', async (t) => {
+  const host = await start({ services })
+  t.after(host.stop)
+  host.rt.state.switching.b = { botId: 'b' }
+  const agent = host.agentOf('b')
+  agent.inbox.nextStep.push(change('edit1'))
+  agent.inbox.nextTurn.push(change('edit2'))
+  await host.rt.heldBack()
+  assert.deepEqual(agent.calls, [])
+  assert.deepEqual(inboxTexts(agent), [])
+  assert.deepEqual(host.state().switching, {})
+})
+
 // #571: archiving with stopActivity drops the tasks the earlier part still owns, so
 // the archive waits for the task move the switch started.
 test('an earlier part is stopped only after its tasks moved to the fresh part', async (t) => {
