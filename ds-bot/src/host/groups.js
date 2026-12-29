@@ -1013,23 +1013,29 @@ export function install(rt) {
     let wake = () => {}
     round.nudge = () => { due = true; wake() }
     signal.addEventListener('abort', round.nudge, { once: true })
-    while (!signal.aborted) {
-      if (!due) await new Promise((resolve) => { wake = resolve })
-      due = false
-      if (signal.aborted) break
-      drainRoomInbox(room, round, agent)
-      for (const slot of round.slots) {
-        if (!startable(round, slot)) continue
-        const turn = memberTurn(room, round, slot, signal)
-          .catch(error => rt.warn('ds-bot: group turn of %s in %s failed: %s', slot.name, room.name, error))
-          .finally(() => { turns.delete(turn); round.nudge() })
-        turns.add(turn)
+    try {
+      while (!signal.aborted) {
+        if (!due) await new Promise((resolve) => { wake = resolve })
+        due = false
+        if (signal.aborted) break
+        drainRoomInbox(room, round, agent)
+        for (const slot of round.slots) {
+          if (!startable(round, slot)) continue
+          const turn = memberTurn(room, round, slot, signal)
+            .catch(error => rt.warn('ds-bot: group turn of %s in %s failed: %s', slot.name, room.name, error))
+            .finally(() => { turns.delete(turn); round.nudge() })
+          turns.add(turn)
+        }
+        // The greeting round leaves the user's messages for a round of their own.
+        if (turns.size === 0 && !round.slots.some(slot => slot.status === 'waiting') && (round.kickoff || waitingLines(agent).length === 0)) break
       }
-      // The greeting round leaves the user's messages for a round of their own.
-      if (turns.size === 0 && !round.slots.some(slot => slot.status === 'waiting') && (round.kickoff || waitingLines(agent).length === 0)) break
+    } finally {
+      // The loop cannot take more calls, but members it started still own this round.
+      round.closed = true
+      signal.removeEventListener('abort', round.nudge)
+      await Promise.allSettled([...turns])
+      delete round.nudge
     }
-    await Promise.allSettled([...turns])
-    delete round.nudge
     // The admin was alone with the user's message and passed: the round ends with
     // nothing said. The group says so once, so the user knows to call a member.
     const alone = round.soleAdmin !== undefined && round.slots.find(slot => slot.id === round.soleAdmin.id)?.status === 'passed'
@@ -1199,6 +1205,10 @@ export function install(rt) {
     const round = running.starting ? await running.ready : running
     if (round === undefined) {
       startRound(room, posts, await rt.resolveAgent(rt.sessionOfRoom(room)))
+      return
+    }
+    if (round.closed || round.abort.signal.aborted) {
+      laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
       return
     }
     const members = room.members.map(rt.botOf).filter(Boolean)
@@ -1405,17 +1415,17 @@ export function install(rt) {
     rt.roomProgress.set(key, round)
     holder.settle(round)
     try {
-      await runRound(room, round, signal, agent)
-    } catch (error) {
-      rt.warn('ds-bot: group round in %s stopped: %s', room.name, error)
-    } finally {
-      finalizing.add(room.id)
-      rt.roomProgress.delete(key)
+      try {
+        await runRound(room, round, signal, agent)
+      } catch (error) {
+        rt.warn('ds-bot: group round in %s stopped: %s', room.name, error)
+      } finally {
+        finalizing.add(room.id)
+        rt.roomProgress.delete(key)
+      }
       round.to = room.seq
       // How the round ended, beside what was said in it.
       rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
-    }
-    try {
       if (signal.aborted) {
         for (const turn of round.started) {
           void rt.stopRoomTurn?.(room.sessions?.[turn.botId] ?? turn.sessionId, turn.exchangeId)
@@ -1655,7 +1665,13 @@ export function install(rt) {
   // once, and the members it calls start in that round, so it is not held back until
   // the round ends and never sits in the group Session's QueueDock (#663).
   async function postToRoom(room, sender, text, extra = {}, files = []) {
-    const running = [...rt.roomProgress.values()].find(round => round.roomId === room.id && round.nudge !== undefined)
+    // A stop notice still belongs to the member's draining round. A post that
+    // needs another speaker must go through the group Session instead.
+    const noticeOnly = extra.resumed || (!extra.askedBy && (extra.stopped || extra.failed !== undefined))
+    const running = [...rt.roomProgress.values()].find(round => round.roomId === room.id && !round.starting
+      && (noticeOnly
+        ? !round.abort.signal.aborted || round.slots.some(slot => slot.id === sender.id)
+        : round.nudge !== undefined && !round.closed && !round.abort.signal.aborted))
     if (running !== undefined) {
       if (extra.failed !== undefined) {
         // A failed model call is in the log already (noteFailure); the round names it.

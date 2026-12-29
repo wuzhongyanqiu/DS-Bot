@@ -1417,3 +1417,74 @@ test('a group whose state was not saved after its last line goes on numbering af
   assert.equal(new Set(seqs).size, seqs.length)
   assert.ok(again.rt.ledger.records(`group-${room.id}`).some(record => record.text === 'Two' && record.seq === seq + 2))
 })
+
+test('a group accepts the next message when writing its round record fails', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  await call('update-room', { id: room.id, mode: 'admin' })
+  const append = rt.ledger.append
+  let failed = false
+  rt.ledger.append = (book, record) => {
+    if (!failed && record.event === 'round') {
+      failed = true
+      throw new Error('round write failed')
+    }
+    return append(book, record)
+  }
+  await emit(room.id, userMessage('First request'))
+  const running = relay(room.id, 'first')
+  const first = await turnFor(sent)
+  await answer(first.sessionId, first.message.source.exchangeId, 'First result', 1)
+  await running
+  assert.ok(failed)
+  assert.equal(rt.roomActive(room.id), false)
+
+  await emit(room.id, userMessage('Try again'))
+  const retry = relay(room.id, 'retry')
+  const next = await turnFor(sent, first)
+  assert.match(next.message.content[0].text, /Try again/)
+  await answer(next.sessionId, next.message.source.exchangeId, 'Second result', 2)
+  assert.deepEqual(JSON.parse(await retry).replies.map(row => row.text), ['Second result'])
+})
+
+test('a failed group loop drains active turns before handing new posts to the next round', async (t) => {
+  const { call, emit, userMessage, relay, inboxOf, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  await call('update-room', { id: room.id, mode: 'admin' })
+  await emit(room.id, userMessage('Keep working'))
+  const running = relay(room.id, 'working')
+  const first = await turnFor(sent)
+  const inbox = inboxOf(room.id)
+  const interrupted = new Promise(resolve => {
+    Object.defineProperty(inbox, 'nextStep', {
+      configurable: true,
+      get() {
+        Object.defineProperty(inbox, 'nextStep', { writable: true, value: [] })
+        resolve()
+        throw new Error('inbox read failed')
+      },
+    })
+  })
+  rt.nudgeRoom(room.id)
+  await interrupted
+  await new Promise(resolve => setImmediate(resolve))
+  const rounds = () => rt.ledger.records(`group-${room.id}`).filter(row => row.event === 'round')
+  assert.equal(rounds().length, 0, 'the first member is still speaking')
+
+  await emit(room.id, userMessage('@Writer follow up'))
+  await rt.teamTools.find(tool => tool.name === 'group_relay').execute({}, {
+    agent: { id: room.id, inbox }, callId: 'follow-up',
+  })
+  assert.equal(sent.length, 1)
+  await answer(first.sessionId, first.message.source.exchangeId, 'First result', 1)
+  const writer = await turnFor(sent, first)
+  assert.ok(writer)
+  assert.match(writer.message.content[0].text, /@Writer follow up/)
+  await answer(writer.sessionId, writer.message.source.exchangeId, 'Follow-up result', 2)
+  await running
+  assert.equal(rounds().length, 2)
+  assert.equal(sent.length, 2)
+  assert.equal(rt.roomActive(room.id), false)
+})
