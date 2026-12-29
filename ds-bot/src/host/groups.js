@@ -1197,15 +1197,34 @@ export function install(rt) {
     if (finalizing.has(roomId)) stoppedFinishing.add(roomId)
     return round !== undefined || finalizing.has(roomId)
   }
+  function relayPosts(room, posts, agent, key) {
+    const running = runningRound(room.id)
+    if (running !== undefined) return joinRound(room, running, posts, agent)
+    const queued = [...(laterPosts.get(room.id) ?? []), ...posts]
+    if (finalizing.has(room.id)) {
+      laterPosts.set(room.id, queued)
+      return
+    }
+    // What a stopped round left waiting goes first.
+    laterPosts.delete(room.id)
+    startRound(room, queued, agent, key)
+  }
+
   // A call that comes in while a round runs joins it: the user's messages are answered in
   // it, a Bot's post calls its members in it. A goal post, a greeting, a message with
   // images or chat references, or anything while the greeting round runs, opens the next
   // round instead.
-  async function joinRound(room, running, posts) {
+  async function joinRound(room, running, posts, agent) {
     const round = running.starting ? await running.ready : running
     if (round === undefined) {
-      startRound(room, posts, await rt.resolveAgent(rt.sessionOfRoom(room)))
-      return
+      // Several relays can be waiting on the same failed start. Claim the room
+      // synchronously with this relay's agent, or join the replacement already there.
+      if (disposed || rt.roomOf(room.id) !== room || posts.length === 0) return
+      if (running.abort.signal.aborted) {
+        laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+        return
+      }
+      return relayPosts(room, posts, agent)
     }
     if (round.closed || round.abort.signal.aborted) {
       laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
@@ -1496,15 +1515,8 @@ export function install(rt) {
       // Its own id: two calls with nothing said between them start at the same seq.
       const anchor = randomUUID()
       rt.ledger.append(bookOf(room.id), { event: 'anchor', id: anchor, from, time: Date.now() })
-      const running = runningRound(room.id)
-      if (running !== undefined) await joinRound(room, running, queued)
-      else if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...queued])
-      else {
-        // What a stopped round left waiting goes first.
-        const left = laterPosts.get(room.id) ?? []
-        laterPosts.delete(room.id)
-        startRound(room, [...left, ...queued], exec.agent, exec.callId)
-      }
+      const joined = relayPosts(room, queued, exec.agent, exec.callId)
+      if (joined !== undefined) await joined
       exec.concludeTurn?.()
       return JSON.stringify({ from, anchor })
     },

@@ -1488,3 +1488,42 @@ test('a failed group loop drains active turns before handing new posts to the ne
   assert.equal(sent.length, 2)
   assert.equal(rt.roomActive(room.id), false)
 })
+
+test('posts waiting on a failed group startup share one replacement round', async (t) => {
+  const { call, emit, userMessage, inboxOf, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const agent = { id: room.id, inbox: inboxOf(room.id) }
+  const tool = rt.teamTools.find(item => item.name === 'group_relay')
+  const dispatch = callId => tool.execute({}, { agent, callId })
+  const save = rt.save
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  await emit(room.id, userMessage('Open the room'))
+  rt.save = async () => {
+    rt.save = save
+    entered.resolve()
+    await gate.promise
+    throw new Error('startup failed')
+  }
+  await dispatch('opening')
+  await entered.promise
+  const records = () => rt.ledger.records(`group-${room.id}`)
+  await emit(room.id, userMessage('@Writer take notes'))
+  const one = dispatch('one')
+  assert.ok(await waitFor(() => records().filter(row => row.event === 'anchor')[1]))
+  await emit(room.id, userMessage('@Chief check the notes'))
+  const two = dispatch('two')
+  assert.ok(await waitFor(() => records().filter(row => row.event === 'anchor')[2]))
+  gate.resolve()
+  await Promise.all([one, two])
+  assert.equal(rt.roomProgress.size, 1)
+  const first = await turnFor(sent)
+  await answer(first.sessionId, first.message.source.exchangeId, 'Notes ready', 1)
+  const second = await turnFor(sent, first)
+  assert.notEqual(second.sessionId, first.sessionId)
+  await answer(second.sessionId, second.message.source.exchangeId, 'Checked', 2)
+  await Promise.all(rt.roomRounds(room.id))
+  assert.equal(records().filter(row => row.event === 'round').length, 1)
+  assert.equal(sent.length, 2)
+})
