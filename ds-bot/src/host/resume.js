@@ -152,10 +152,14 @@ export function install(rt) {
     else turns[id] = next
     persist()
   }
+  // The startup snapshot outlives withdrawals and reads. Retire the exact note:
+  // a merged request or retry may already reuse its exchange ID.
+  let retired = Object.keys(interrupted.queued).length > 0 ? new WeakSet() : undefined
   const forgetQueued = (exchangeId) => {
     for (const [sessionId, list] of Object.entries(queued)) {
       const at = list.findIndex(item => item.args.exchangeId === exchangeId)
       if (at === -1) continue
+      retired?.add(list[at])
       const rest = list.toSpliced(at, 1)
       queued = { ...queued }
       if (rest.length === 0) delete queued[sessionId]
@@ -192,9 +196,6 @@ export function install(rt) {
   ctx.on('agent/inbox/discarded', ({ message } = {}) => {
     if (message?.source?.kind === SOURCE_KIND && message.source.exchangeId) forgetQueued(message.source.exchangeId)
   })
-  // Exchanges a turn took up since this start, until the resends are done, so a resend
-  // never repeats one.
-  let taken = Object.keys(interrupted.queued).length > 0 ? new Set() : undefined
   // The first turn event of each Session since this start, until the noted turns are
   // picked up. A turn that ends, or still runs, before one starts here outlived the
   // last run: only DS Bot restarted (the plugin reloaded) and DSH went on.
@@ -206,7 +207,6 @@ export function install(rt) {
       firstTurn.set(id, { type: event.type, turn: event.data?.turn, reason: event.data?.reason })
     }
     if (event.type === 'user/message' && event.data?.source?.kind === SOURCE_KIND && event.data.source.exchangeId) {
-      taken?.add(event.data.source.exchangeId)
       forgetQueued(event.data.source.exchangeId)
     }
     if (!rt.isBotSession(id)) return
@@ -297,17 +297,14 @@ export function install(rt) {
   // for the next start instead of losing them.
   async function resendQueued(sessionId, list) {
     const fresh = list.filter(item => !(defer && item.at <= reloadAt) && rt.botOf(item.args?.toId) !== undefined
-      && sessionFor(sessionId, item.args) !== undefined && taken?.has(item.args.exchangeId) !== true)
+      && sessionFor(sessionId, item.args) !== undefined && retired?.has(item) !== true)
     if (fresh.length === 0) return
     const target = sessionFor(sessionId, fresh[0].args)
     const agent = await rt.resolveAgent(target)
     const waiting = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(message => message.source?.exchangeId))
-    for (const { args } of fresh) {
-      if (waiting.has(args.exchangeId)) continue
-      if (taken?.has(args.exchangeId) === true) {
-        forgetQueued(args.exchangeId)
-        continue
-      }
+    for (const item of fresh) {
+      const { args } = item
+      if (waiting.has(args.exchangeId) || retired?.has(item)) continue
       // A request that waited through a restart reaches its target late: the work
       // it is for is marked, so the answer that comes back says so.
       if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
@@ -442,7 +439,7 @@ export function install(rt) {
     for (const [oldId, list] of Object.entries(pending)) {
       if (!Array.isArray(list)) continue
       for (const item of list) {
-        if (item?.args?.exchangeId === undefined || taken?.has(item.args.exchangeId) === true || rt.botOf(item.args.toId) === undefined) continue
+        if (item?.args?.exchangeId === undefined || retired?.has(item) === true || rt.botOf(item.args.toId) === undefined) continue
         const key = sessionFor(oldId, item.args) ?? oldId
         queued = { ...queued, [key]: [...(queued[key] ?? []), item] }
       }
@@ -467,7 +464,7 @@ export function install(rt) {
       if (!Array.isArray(list)) continue
       await resendQueued(sessionId, list).catch(error => rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error))
     }
-    taken = undefined
+    retired = undefined
     for (const [sessionId, record] of cut) {
       await resumeTurn(sessionId, record).catch(error => rt.warn('ds-bot: picking up the turn of %s failed: %s', sessionId, error))
     }

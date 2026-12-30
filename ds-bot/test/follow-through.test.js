@@ -584,6 +584,52 @@ test('a message a shutdown cancelled is sent again once; one still waiting, take
   assert.deepEqual(third.agentOf('b').calls.map(message => message.source.exchangeId), [plan, numbers].map(message => message.source.exchangeId))
 })
 
+test('recovery skips a withdrawal during startup and keeps its replacement under the same exchange', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const home = freshHome(t)
+  const first = await start(home)
+  for (const message of ['Withdrawn', 'Original', 'Still pending']) {
+    await first.tool('message_bot', { to: 'Writer', message, when: 'queue' }, 'a')
+  }
+  const [withdrawn, original, pending] = first.agentOf('b').calls
+  await first.stop()
+
+  const second = await start(home)
+  for (const message of [withdrawn, original]) {
+    for (const listener of second.ctx.listeners.get('agent/inbox/discarded')) listener({ message })
+  }
+  await rt.deliver({ fromId: 'a', toId: 'b', role: 'request', text: 'Replacement', exchangeId: original.source.exchangeId, merged: true })
+  t.mock.timers.tick(3000)
+  await settle(() => second.agentOf('b').calls.some(message => message.source.exchangeId === pending.source.exchangeId))
+  await second.stop()
+  assert.deepEqual(second.agentOf('b').calls.map(message => text(message).split('\n').at(-1)), ['Replacement', 'Still pending'])
+  assert.deepEqual(notes(home).queued.b.map(item => item.args.text), ['Still pending', 'Replacement'])
+})
+
+test('a withdrawal while recovery opens the inbox cannot be sent from the startup snapshot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const home = freshHome(t)
+  const first = await start(home)
+  for (const message of ['Withdrawn', 'Still pending']) {
+    await first.tool('message_bot', { to: 'Writer', message, when: 'queue' }, 'a')
+  }
+  const [withdrawn, pending] = first.agentOf('b').calls
+  await first.stop()
+
+  const second = await start(home)
+  const resolve = second.ctx.sessionController.resolveAgent
+  second.ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'b') {
+      second.ctx.sessionController.resolveAgent = resolve
+      for (const listener of second.ctx.listeners.get('agent/inbox/discarded')) listener({ message: withdrawn })
+    }
+    return resolve(id)
+  }
+  t.mock.timers.tick(3000)
+  await settle(() => second.agentOf('b').calls.some(message => message.source.exchangeId === pending.source.exchangeId))
+  assert.deepEqual(second.agentOf('b').calls.map(message => message.source.exchangeId), [pending.source.exchangeId])
+})
+
 test('a queued request kept over a restart is sent again however old, and the asker is told it was late', async (t) => {
   const home = freshHome(t)
   const first = await start(home)
