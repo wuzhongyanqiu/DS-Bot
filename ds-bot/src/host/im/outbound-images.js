@@ -455,11 +455,13 @@ export const FILE_EXTENSIONS = new Set([
   '.mp3', '.wav', '.ogg', '.flac', '.mp4', '.mov', '.webm',
 ])
 
-export function extractLocalMarkdownFiles(markdown) {
+export const CHAT_EXTENSIONS = new Set([...FILE_EXTENSIONS, '.svg', '.json', '.markdown', '.tsv'])
+
+export function extractLocalMarkdownFiles(markdown, extensions = FILE_EXTENSIONS) {
   return extractMarkdownLinks(markdown, true).filter((link) => {
     if (link.image === true || /#l\d+(?:-\d+)?(?:\b|$)/i.test(link.path)) return false
     const decoded = decodePercentEncoding(stripTargetSuffix(link.path))
-    return FILE_EXTENSIONS.has(extname(decoded.replace(/\\/g, '/')).toLowerCase())
+    return extensions.has(extname(decoded.replace(/\\/g, '/')).toLowerCase())
   })
 }
 

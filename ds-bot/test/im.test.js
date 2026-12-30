@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -95,9 +95,9 @@ async function start({ platform = 'telegram', adapter, seed, services } = {}) {
   const real = adapters[platform]
   adapters[platform] = fake
   const rt = createRuntime(ctx, { home })
-  const emitEvent = (sessionId, type, data) => {
+  const emitEvent = (sessionId, type, data, seq) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) {
-      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, seq, time: Date.now() })
     }
   }
   const fireApprovals = (request, next) => Promise.all((ctx.listeners.get('approval/request') ?? [])
@@ -807,7 +807,10 @@ test('WeCom links review, explicit file delivery and follow-ups to one paired di
   s.rt.state.questions.a = { id: 'review-q', question: 'Only for One?', options: [{ label: 'yes' }, { label: 'no' }] }
   await s.rt.save()
   await s.flush()
-  assert.deepEqual(s.fake.sent.filter(item => item.buttons).map(item => item.chat.key), ['dm-u1'])
+  const cards = s.fake.sent.filter(item => item.buttons)
+  assert.deepEqual(cards.map(item => item.chat.key), ['dm-u1', 'dm-u1'])
+  assert.deepEqual(cards[0].buttons.map(button => button.label), ['result.txt', 'view.png'])
+  assert.match(cards[1].buttons[0].data, /^q:/)
   delete s.rt.state.questions.a
   await s.rt.save()
   await dm(s, 'u2', '文件 1')
@@ -857,4 +860,151 @@ test('WeCom review excludes isolated Bots, group chats and unrelated turns', asy
   assert.equal((await s.rt.reviewRequest({ op: 'get', id: task.id })).text, '')
   one.chats['dm-u1'].target = { botId: 'b' }
   assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [])
+})
+
+async function fileChat(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'wecom-links-')))
+  const home = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previous = process.env[home]
+  process.env[home] = root
+  t.after(() => {
+    if (previous === undefined) delete process.env[home]
+    else process.env[home] = previous
+    rmSync(root, { recursive: true, force: true })
+  })
+  const folder = join(root, 'team')
+  const desktop = join(root, 'Desktop')
+  mkdirSync(folder)
+  mkdirSync(desktop)
+  const s = await start({ platform: 'wecom' })
+  t.after(s.stop)
+  const { id } = await add(s)
+  const conn = s.rt.state.im.connections[id]
+  const chat = { key: 'one', kind: 'direct', title: 'One' }
+  const sender = { id: 'one' }
+  conn.paired.push({ id: 'one', name: 'One', at: 1 })
+  conn.chats.one = { kind: 'direct', title: 'One', at: 1 }
+  s.ctx.workspaceRegistry.get = () => ({ path: folder })
+  const history = new Map()
+  s.ctx.sessionController.page = async ({ address, throughSeq }) => {
+    assert.equal(address.sessionId, 'a')
+    return { records: [...history.values()].filter(event => event.seq <= throughSeq).map(event => ({ event })) }
+  }
+  const reply = (seq, text) => {
+    const data = { turn: seq, message: { content: [{ type: 'text', text }, { type: 'tool-call', name: 'fixture' }] } }
+    const event = { type: 'assistant/message', data, seq }
+    history.set(seq, event)
+    s.emitEvent('a', event.type, data, seq)
+  }
+  const wait = async check => {
+    for (let i = 0; i < 150 && !check(); i++) await s.flush()
+    assert.ok(check())
+  }
+  const ask = text => s.fake.handlers.onMessage({ chat, sender, text })
+  const tap = (button, extra) => s.fake.handlers.onAction({ chat, sender, data: button.data, ...extra })
+  const deliveries = () => s.fake.sent.filter(x => x.image || x.file)
+  const link = (path, inline = false) => (inline ? '!' : '') + '[item](<' + path.replaceAll('\\', '/') + '>)'
+  return { ...s, folder, desktop, conn, history, reply, wait, ask, tap, deliveries, link }
+}
+
+test('WeCom offers retained private reply files on resume and mid-tool, only on explicit selection', async t => {
+  const s = await fileChat(t)
+  const image = join(s.desktop, '示意 图.png')
+  const doc = join(s.folder, '交付 说明.md')
+  writeFileSync(image, Buffer.from('89504e470d0a1a0a', 'hex'))
+  writeFileSync(doc, 'report')
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'resume', resumed: true } })
+  s.reply(4197, s.link(image) + '\n' + s.link(doc))
+  await s.wait(() => s.fake.sent.length)
+  const first = s.fake.sent[0]
+  assert.deepEqual(first.buttons.map(b => b.label), ['示意 图.png', '交付 说明.md'])
+  assert.doesNotMatch(first.text, /Desktop|[<>]/)
+  assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [])
+  for (const text of ['one', 'two']) {
+    await s.ask(text)
+    const { requestId: rpcId, content } = s.prompts.at(-1)
+    s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId }, content })
+  }
+  s.reply(4212, s.link(image, true) + ' [report](交付%20说明.md)')
+  await s.wait(() => s.fake.sent.length === 2)
+  const last = s.fake.sent[1]
+  assert.deepEqual(last.buttons.map(b => b.label), ['示意 图.png', '交付 说明.md'])
+  assert.equal(s.deliveries().length, 0)
+  const [task] = await s.rt.reviewRequest({ op: 'list' })
+  assert.equal(task.count, 1)
+  const fromBrowser = await s.rt.reviewRequest({ op: 'file', id: task.id, index: 0, offset: 0 })
+  assert.equal(Buffer.from(fromBrowser.chunk, 'base64').toString(), 'report')
+  await assert.rejects(s.rt.reviewRequest({ op: 'file', id: task.id, index: 1, offset: 0 }))
+  await s.tap(first.buttons[1])
+  await s.tap(last.buttons[0])
+  await s.tap(last.buttons[0])
+  await s.ask('文件 1')
+  await s.wait(() => s.deliveries().length === 3)
+  assert.deepEqual(s.deliveries().map(x => x.image ?? x.file), ['交付 说明.md', '示意 图.png', '示意 图.png'])
+  assert.equal(s.prompts.length, 2)
+})
+
+test('WeCom attachment choices reject another user, group, missing event, changed bytes and revoked grants', async t => {
+  const s = await fileChat(t)
+  const file = join(s.folder, 'view.md')
+  const link = s.link(file)
+  writeFileSync(file, 'content')
+  const page = s.ctx.sessionController.page
+  s.ctx.sessionController.page = async opts => {
+    if (opts.throughSeq === 1) await delay(25)
+    return page(opts)
+  }
+  s.reply(1, 'one ' + link)
+  s.reply(2, 'two ' + link)
+  await s.wait(() => s.fake.sent.length === 2)
+  assert.deepEqual(s.fake.sent.map(entry => entry.text.split(' ')[0]), ['one', 'two'])
+  const [first, second] = s.fake.sent.map(entry => entry.buttons[0])
+  s.conn.paired.push({ id: 'two', at: 2 })
+  await s.tap(first, { sender: { id: 'two' } })
+  await s.tap(first, { chat: { key: 'one', kind: 'group' } })
+  await s.tap(first, { chat: { key: 'other', kind: 'direct' } })
+  await s.flush()
+  assert.equal(s.deliveries().length, 0)
+  const sent = s.fake.sent.length
+  s.history.delete(2)
+  await s.tap(second)
+  await s.wait(() => s.fake.sent.length === sent + 1)
+  assert.equal(s.deliveries().length, 0)
+  writeFileSync(file, 'replacement')
+  await s.tap(first)
+  await s.wait(() => s.fake.sent.length === sent + 2)
+  assert.equal(s.deliveries().length, 0)
+  s.reply(3, link)
+  await s.wait(() => s.fake.sent.length === sent + 3)
+  const again = s.fake.sent.at(-1).buttons[0]
+  s.conn.chats.one.target = { botId: 'b' }
+  await s.tap(again)
+  s.conn.paired = []
+  await s.tap(again)
+  await s.flush()
+  assert.equal(s.deliveries().length, 0)
+  assert.equal(s.prompts.length, 0)
+})
+
+test('WeCom keeps code and blocked paths out of private file choices and does not grant mirrored files to multiple recipients', async t => {
+  const s = await fileChat(t)
+  const paths = ['view.svg', 'report.html', 'data.json', 'settings.json', 'ignored.txt', 'nested/code.md', 'secret.json']
+    .map(name => join(s.folder, name))
+  mkdirSync(join(s.folder, 'nested', '.git'), { recursive: true })
+  for (const path of paths) writeFileSync(path, 'content')
+  const outside = join(s.desktop, 'outside.md')
+  writeFileSync(outside, 'blocked')
+  const body = [paths[0], paths[1], paths[2], paths[3], paths[5], paths[6], outside].map(path => s.link(path)).join(' ') +
+    ' `' + s.link(paths[4]) + '`'
+  s.reply(30, body)
+  await s.wait(() => s.fake.sent.length)
+  assert.deepEqual(s.fake.sent[0].buttons.map(b => b.label), ['view.svg', 'report.html', 'data.json'])
+  for (const button of s.fake.sent[0].buttons) await s.tap(button)
+  await s.wait(() => s.deliveries().length === 3)
+  assert.deepEqual(s.deliveries().map(item => item.file), ['view.svg', 'report.html', 'data.json'])
+  s.conn.paired.push({ id: 'two', at: 2 })
+  s.conn.chats.two = { kind: 'direct', title: 'Two', at: 2 }
+  s.reply(31, body)
+  await s.flush()
+  assert.equal(s.fake.sent.filter(e => e.buttons).length, 1)
 })

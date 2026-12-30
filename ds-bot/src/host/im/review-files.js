@@ -4,12 +4,13 @@ import { lstat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
+import { chatLinks } from '../../shared/chat-files.js'
 import { within } from '../folders.js'
 import { looksSecret } from '../memory-entries.js'
 import { detectImageMediaType } from './platforms/media.js'
 import { cleanLocalTarget } from '../local-targets.js'
 import { approvedRealDirectory, openFileWithinRoot, drainFileHandle } from '../safe-file.js'
-import { extractLocalMarkdownFiles, extractLocalMarkdownImages, FILE_EXTENSIONS, MAX_OUTBOUND_FILE_BYTES, MAX_OUTBOUND_FILES } from './outbound-images.js'
+import { extractLocalMarkdownFiles, extractLocalMarkdownImages, CHAT_EXTENSIONS, FILE_EXTENSIONS, MAX_OUTBOUND_FILE_BYTES, MAX_OUTBOUND_FILES } from './outbound-images.js'
 
 const run = promisify(execFile)
 const digest = data => createHash('sha256').update(data).digest('hex')
@@ -51,8 +52,9 @@ export async function readDeliveryBytes(rt, root, path, extensions = FILE_EXTENS
   }
 }
 
-export async function collectFiles(rt, task, body) {
-  const links = [...extractLocalMarkdownImages(body), ...extractLocalMarkdownFiles(body)].sort((a, b) => a.start - b.start)
+export async function collectFiles(rt, task, body, seq) {
+  const links = [...extractLocalMarkdownImages(body), ...extractLocalMarkdownFiles(body, CHAT_EXTENSIONS)].sort((a, b) => a.start - b.start)
+  const absolute = new Map(chatLinks(body).map(link => [link.start, link]))
   const files = task.files
   const start = files.length
   for (const link of links.slice(0, MAX_OUTBOUND_FILES)) {
@@ -60,11 +62,18 @@ export async function collectFiles(rt, task, body) {
     try {
       const path = resolve(task.root, cleanLocalTarget(link.path))
       if (files.some(file => file.path === path)) continue
-      const data = await readDeliveryBytes(rt, task.root, path)
+      const explicit = absolute.get(link.start)
+      const outside = !within(path, task.root)
+      const direct = task.mirror || outside || !FILE_EXTENSIONS.has(extname(path).toLowerCase())
+      if (direct && (!task.readLink || !explicit || resolve(explicit.path) !== path || explicit.end !== link.end)) continue
+      // An off-workspace link must also pass the private chat's own image
+      // policy. Never treat an absolute path as a new delivery root.
+      if (outside && (!explicit.image || dirname(path) !== resolve(homedir(), 'Desktop'))) continue
+      const data = direct ? await task.readLink(path, seq) : await readDeliveryBytes(rt, task.root, path)
       const name = basename(path)
       if (name.length > 160 || task.total + data.length > MAX_OUTBOUND_FILE_BYTES) continue
       task.total += data.length
-      files.push({ path, name, size: data.length, hash: digest(data), image: /\.(?:jpe?g|png)$/i.test(name) && data.length <= 2 * 1024 * 1024 && ['image/jpeg', 'image/png'].includes(detectImageMediaType(data)) })
+      files.push({ path, name, direct, seq, size: data.length, hash: digest(data), image: /\.(?:jpe?g|png)$/i.test(name) && data.length <= 2 * 1024 * 1024 && ['image/jpeg', 'image/png'].includes(detectImageMediaType(data)) })
     } catch { /* Never reveal which other local paths exist. */ }
   }
   for (const link of links.reverse()) body = body.slice(0, link.start) + (link.alt || '📎') + body.slice(link.end)
@@ -74,7 +83,7 @@ export async function collectFiles(rt, task, body) {
 export async function readDelivery(rt, task, index) {
   const file = task.files[index]
   if (!file || !Number.isSafeInteger(index)) throw new Error('Unavailable')
-  const data = await readDeliveryBytes(rt, task.root, file.path)
+  const data = file.direct ? await task.readLink(file.path, file.seq) : await readDeliveryBytes(rt, task.root, file.path)
   if (digest(data) !== file.hash) throw new Error('File changed')
   return { name: file.name, data, image: file.image }
 }

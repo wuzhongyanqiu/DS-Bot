@@ -7,7 +7,7 @@ import { HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
 import { within } from './folders.js'
 import { approvedRealDirectory, rootedPath } from './safe-file.js'
 import { readDeliveryBytes } from './im/review-files.js'
-import { FILE_EXTENSIONS } from './im/outbound-images.js'
+import { CHAT_EXTENSIONS as extensions } from './im/outbound-images.js'
 import { detectImageMediaType } from './im/platforms/media.js'
 
 const MAX = 32 * 1024 * 1024
@@ -17,7 +17,6 @@ const CHUNK = 1536 * 1024
 const digest = data => createHash('sha256').update(data).digest('hex')
 const linkedId = (id, path) => 'link:' + digest(JSON.stringify([id, path]))
 const missing = () => Object.assign(new Error('This file is not available in this chat.'), { code: 'bot/not-found' })
-const extensions = new Set([...FILE_EXTENSIONS, '.svg', '.json', '.markdown', '.tsv'])
 const supported = name => extensions.has(extname(name).toLowerCase())
 
 export function chatRefs(item, sessionId) {
@@ -68,6 +67,24 @@ async function readLinked(rt, scope, link) {
     if (/\.(?:json|svg|html?|txt|csv|tsv|md|markdown)$/i.test(link.name)
       && /(?:api[_-]?key|access[_-]?token|authorization|private[_-]?key|client[_-]?secret|password)\s*['"]?\s*[:=]\s*\S/i.test(bytes.toString('utf8'))) throw missing()
     return bytes
+  }
+  throw missing()
+}
+
+// A private IM card refers to the exact public reply that issued it. A
+// matching path in an earlier session or another turn cannot authorize it.
+export async function readReplyLink(rt, botId, sessionId, seq, path) {
+  if (!Number.isSafeInteger(seq) || rt.chatOwners.get(sessionId) !== botId || rt.chatOf(botId) !== sessionId ||
+    rt.isPrivate(botId) || rt.botOf(botId)?.isolation) throw missing()
+  const page = await rt.ctx.sessionController.page({
+    address: { kind: 'session', sessionId }, throughSeq: seq, maxMessages: 1,
+  }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+  const event = page.records.find(row => row.event.seq === seq)?.event
+  if (event?.type !== 'assistant/message') throw missing()
+  for (const item of rt.displayItems(sessionId, [event])) {
+    if (item.kind !== 'bot') continue
+    const link = chatLinks(item.text).find(found => resolve(found.path) === path)
+    if (link) return readLinked(rt, { botId }, link)
   }
   throw missing()
 }

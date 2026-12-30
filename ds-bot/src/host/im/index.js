@@ -383,6 +383,15 @@ export function install(rt) {
         continue
       }
       try {
+        if (job.prepared) {
+          const content = await job.prepared
+          if (!content || !job.valid()) {
+            queue.jobs.shift()
+            continue
+          }
+          Object.assign(job, content)
+          delete job.prepared
+        }
         if (job.attachment) {
           const file = await job.attachment()
           if (job.valid()) await runner.handle[file.image ? 'sendImage' : 'sendFile']({ ...job.chat, valid: job.valid }, file)
@@ -505,7 +514,15 @@ export function install(rt) {
     return undefined
   }
 
-  const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey })
+  const soleDirect = (conn, key, botId) => {
+    if (!paired(conn, key) || conn.chats?.[key]?.kind !== 'direct') return false
+    const recipients = Object.values(connections())
+      .filter(other => other.enabled !== false && other.platform === 'wecom')
+      .flatMap(other => listeners(other, { botId }).filter(({ chat, chatKey }) => chat.kind === 'direct' && paired(other, chatKey))
+        .map(({ chatKey }) => ({ id: other.id, chatKey })))
+    return recipients.length === 1 && recipients[0].id === conn.id && recipients[0].chatKey === key
+  }
+  const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey, soleDirect })
   rt.reviewRequest = reviews.request
 
   const onMessage = (conn) => async (msg) => {
@@ -601,6 +618,10 @@ export function install(rt) {
     if (!paired(conn, action.sender.id)) return
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
+    if (conn.platform === 'wecom' && data.startsWith('f:')) {
+      if (chat.kind === 'direct' && !reviews.pick(conn, action)) await sendCardReply(conn, chat, text('stale'))
+      return
+    }
     // Button data is `<kind>:<id>:<choice>`; the id is everything between the
     // first and the last colon, so an id with a colon in it still parses.
     const cut = data.lastIndexOf(':')
@@ -1120,10 +1141,14 @@ export function install(rt) {
     for (const item of rt.displayItems(session.id, [event])) {
       if (item.kind !== 'bot' && item.kind !== 'view') continue
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
-      if (reviews.answer(session.id, body)) continue
+      if (reviews.answer(session.id, body, item.seq)) continue
       for (const conn of Object.values(connections())) {
         if (!runners.has(conn.id)) continue
-        for (const { chatKey, chat } of listeners(conn, { botId })) sendTo(conn, chatKey, { key: chatKey, kind: chat.kind, title: chat.title }, body)
+        for (const { chatKey, chat } of listeners(conn, { botId })) {
+          const destination = { key: chatKey, kind: chat.kind, title: chat.title }
+          if (item.kind === 'bot' && reviews.mirror(conn, destination, botId, session.id, body, item.seq)) continue
+          sendTo(conn, chatKey, destination, body)
+        }
       }
     }
   })
