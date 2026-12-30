@@ -17,7 +17,7 @@ const { JSDOM } = requireHarness('jsdom')
 // motion.js; they run in each test's jsdom document through the vm context.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { installStyles, installCompiledStyles } from './src/client/styles.js'",
+    contents: "export { installStyles, installCompiledStyles } from './src/client/styles.js'; export { chatRoom, collapsedTrackWidth } from './src/client/frame-watch.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -189,4 +189,22 @@ test('the tools toolbar keeps its own stacking context for the hover bridge', ()
 test('the flat toolbar does not cover reactions below the message', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   assert.match(css, /body\[data-bt-layout=flat\] \.bt-msg:has\(>\.bt-reacts\) \.bt-tools\{bottom:0\}/)
+})
+
+test('the paired mobile conversation reserves the Bot rail without a desktop frame', () => {
+  const { window, module } = bench([])
+  const { chatRoom, collapsedTrackWidth } = module.exports
+  const { document } = window
+  assert.equal(collapsedTrackWidth(), 56)
+  document.body.innerHTML = '<div class="dshm-shell"><div data-pane="sidebar"></div><main data-pane="conversation"></main></div>'
+  const pane = document.querySelector('main')
+  assert.equal(collapsedTrackWidth(), 0)
+  chatRoom.setLeft(88)
+  assert.equal(chatRoom.columns().length, 1)
+  assert.equal(chatRoom.columns()[0], pane)
+  const style = tagged(document, 'chat-room')[0].sheet.cssRules[0].style
+  assert.equal(style.getPropertyValue('margin-left'), '88px')
+  chatRoom.setLeft(null)
+  assert.equal(style.getPropertyValue('margin-left'), '')
+  window.close()
 })

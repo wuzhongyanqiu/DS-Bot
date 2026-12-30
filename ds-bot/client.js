@@ -27725,6 +27725,8 @@ function showsDshRow(dsh, app) {
 }
 
 // src/client/frame-watch.js
+var mobilePane = '.dshm-shell [data-pane="conversation"]';
+var mobileFrame = () => !!document.querySelector(mobilePane);
 var sidebarTrackWidth = () => {
   const column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]');
   if (!column) return null;
@@ -27736,13 +27738,13 @@ var dshCollapsed = () => {
   const column = document.querySelector('[class*="_sidebarCol"]');
   return column ? column.parentElement?.hasAttribute("data-sidebar-collapsed") ?? false : null;
 };
-var collapsedTrackWidth = () => document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
+var collapsedTrackWidth = () => mobileFrame() || document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
 var room = { rule: null, selector: "" };
 var roomRule = () => {
   const live = room.rule?.parentStyleSheet?.ownerNode?.isConnected;
   if (live && room.selector) return room.rule;
   const column = document.querySelector('[class*="_centerCol"]');
-  const selector = column ? [...column.classList].filter((name) => name.includes("_centerCol")).map((name) => `.${CSS.escape(name)}`).join(",") : "";
+  const selector = mobileFrame() ? mobilePane : column ? [...column.classList].filter((name) => name.includes("_centerCol")).map((name) => `.${CSS.escape(name)}`).join(",") : "";
   if (live && !selector) return room.rule;
   const declarations2 = room.rule?.style.cssText ?? "";
   room.rule?.parentStyleSheet?.ownerNode?.remove();
@@ -27792,7 +27794,8 @@ function installFrameWatch(frame) {
     const animating = column?.closest("[data-animating]") != null;
     const width = animating ? null : sidebarTrackWidth();
     const collapsed = dshCollapsed();
-    if (width !== null && collapsed === true) collapsedWidth = width;
+    if (mobileFrame()) collapsedWidth = 0;
+    else if (width !== null && collapsed === true) collapsedWidth = width;
     frame.set((state) => {
       const next = { ...state, viewport: window.innerWidth, collapsedWidth, collapsed: collapsed === true };
       return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed ? state : next;
