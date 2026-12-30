@@ -5,6 +5,8 @@ import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, spawnAgent } from './discover.js'
 import { toCodexInput } from './images.js'
 
+const RECENT_COMPLETIONS = 512
+
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
 const mcpConfig = mcp => ({ url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } })
@@ -18,6 +20,9 @@ export class CodexEngine {
     this.peer = undefined
     this.threads = new Map()
     this.idleMcp = new Map()
+    // A resumed thread gets a new event queue. Keep only recent identities,
+    // never message bodies, across that handoff.
+    this.completed = new Set()
   }
 
   threadFor(dshSessionId) {
@@ -86,8 +91,29 @@ export class CodexEngine {
     return peer
   }
 
+  firstCompletion(thread, turnId, item) {
+    if (!turnId) return true
+    const turn = JSON.stringify([thread.dshSessionId, thread.threadId, turnId])
+    if (this.completed.has(turn)) return false
+    // An unidentifiable item might be an intentional repeat. A progress
+    // update must not reserve the answer's id.
+    if (item && (typeof item.id !== 'string' || !item.id)) return true
+    const key = item ? turn + (item.phase === 'commentary' ? ':progress:' : ':answer:') + item.id : turn
+    if (item && this.completed.has(key)) return false
+    this.completed.add(key)
+    if (this.completed.size > RECENT_COMPLETIONS) this.completed.delete(this.completed.values().next().value)
+    return true
+  }
+
   onNotice(method, params) {
-    const thread = [...this.threads.values()].find(entry => entry.threadId === params?.threadId)
+    if (!params?.threadId) return
+    const thread = [...this.threads.values()].find(entry => !entry.dead && entry.threadId === params.threadId)
+    // The start reply and the first items may share a stdout read. Wait for
+    // the reply's turn id before accepting either a late replay or this turn.
+    if (thread?.earlyNotices && (method === 'item/started' || method === 'item/completed' || method === 'turn/completed')) {
+      thread.earlyNotices.push([method, params])
+      return
+    }
     switch (method) {
       case 'thread/closed':
         for (const [sessionId, parked] of this.idleMcp) {
@@ -97,21 +123,32 @@ export class CodexEngine {
       case 'item/started':
       case 'item/completed': {
         const item = params?.item ?? {}
-        if (thread === undefined) break
+        if (thread === undefined || thread.awaitingPrompt) break
+        if (params.turnId && thread.turnId && params.turnId !== thread.turnId) break
         if (item.type === 'agentMessage' || item.type === 'agent_message') {
-          if (!this.engine.groupQuery || (method === 'item/completed' && item.phase !== 'commentary')) thread.push({ type: 'text', text: item.text ?? '' })
-        }
-        else if (item.type === 'reasoning') thread.push({ type: 'thought', text: (item.content ?? []).join('') || item.text || '' })
+          // A start snapshot can already contain the entire async message.
+          // Only the completed item owns the text, including any streamed deltas.
+          if (method !== 'item/completed' || typeof item.text !== 'string' || !item.text) break
+          if (!this.firstCompletion(thread, params.turnId ?? thread.turnId, item)) break
+          if (item.phase === 'commentary') {
+            if (!this.engine.groupQuery) thread.push({ type: 'activity', own: true, text: '▸ ' + item.text.replaceAll('\n', '\n▸ ') })
+          } else thread.push({ type: 'text', text: item.text })
+        } else if (item.type === 'reasoning') thread.push({ type: 'thought', text: (item.content ?? []).join('') || item.text || '' })
         else if (method === 'item/started' && item.type !== undefined) thread.push({ type: 'activity', text: `▸ ${activityOf(item)}`, own: item.type === 'mcpToolCall' && item.server === 'dsbot' })
         else if (method === 'item/completed' && item.type !== undefined) thread.push({ type: 'heartbeat' })
         break
       }
       case 'turn/completed': {
-        if (thread === undefined) break
+        if (thread === undefined || thread.awaitingPrompt) break
         const turn = params?.turn ?? {}
         // A delayed interrupt acknowledgement can follow the next turn/start.
-        if (turn.id !== undefined && thread.turnId !== undefined && turn.id !== thread.turnId) break
+        // A terminal without its own id only closes the current prompt. It
+        // must not reserve a reused start id for a future prompt.
+        const id = turn.id ?? params.turnId
+        if (id !== undefined && thread.turnId !== undefined && id !== thread.turnId) break
+        if (!this.firstCompletion(thread, id)) break
         thread.turnId = undefined
+        thread.awaitingPrompt = true
         if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed') })
         else thread.push({ type: 'done', reason: 'stop' })
         break
@@ -159,6 +196,8 @@ export class CodexEngine {
   async open(dshSessionId, { cwd, mcp, resumeId, mode, instructions, model }) {
     const peer = await this.ensure()
     const thread = this.threadFor(dshSessionId)
+    // A cold thread/resume can play history before we have sent any input.
+    thread.awaitingPrompt = true
     thread.mcp = mcp
     if (resumeId !== undefined) {
       // A duplicate saved id must never route this Bot to another Bot's tools.
@@ -210,13 +249,23 @@ export class CodexEngine {
 
   async prompt(thread, blocks, { signal, effort }) {
     const peer = await this.ensure()
-    const reply = await peer.request('turn/start', {
-      threadId: thread.threadId,
-      input: toCodexInput(blocks),
-      // The app-server takes the level per turn and keeps it for the next ones.
-      ...(effort === undefined ? {} : { effort }),
-    }, { signal, timeout: 0 })
-    thread.turnId = reply?.turn?.id ?? reply?.id
+    const early = []
+    thread.earlyNotices = early
+    try {
+      const reply = await peer.request('turn/start', {
+        threadId: thread.threadId,
+        input: toCodexInput(blocks),
+        // The app-server takes the level per turn and keeps it for the next ones.
+        ...(effort === undefined ? {} : { effort }),
+      }, { signal, timeout: 0 })
+      thread.turnId = reply?.turn?.id ?? reply?.id
+      thread.awaitingPrompt = false
+    } finally {
+      thread.earlyNotices = undefined
+    }
+    if (this.threads.get(thread.dshSessionId) === thread) {
+      for (const [method, params] of early) this.onNotice(method, params)
+    }
     return thread.turnId
   }
 

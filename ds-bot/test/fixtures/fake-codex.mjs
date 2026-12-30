@@ -76,6 +76,22 @@ async function dispatch(thread, turnId) {
 }
 
 function runTurn(thread, turnId, text, effort) {
+  // An asynchronous message can already be complete in the start snapshot.
+  const progress = text.includes('replay-progress-message')
+  if (progress || text.includes('replay-async-message')) {
+    const item = { id: 'notice', type: 'agentMessage', phase: 'final_answer', delivery: 'async',
+      text: '本轮只在隔离环境演练回复流程，检查同一消息的起始、完成和恢复通知，确认历史与聊天窗口均只显示一次。保留正常重复内容。' }
+    const params = { threadId: thread.id, turnId, item }
+    if (progress) {
+      const update = { ...params, item: { id: 'update', type: item.type, phase: 'commentary', text: item.text } }
+      notice('item/completed', update)
+      notice('item/completed', update)
+    }
+    notice('item/started', params)
+    notice('item/completed', params)
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'completed' } })
+    return
+  }
   if (text.includes('dispatch-mcp')) return void dispatch(thread, turnId)
   if (text.includes('check-proxy')) {
     const wanted = ['one.example', 'two.example', 'localhost', '127.0.0.1', '::1']
