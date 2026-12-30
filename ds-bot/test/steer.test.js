@@ -525,3 +525,21 @@ test('steer resume: turnOf follows a steer cut to its continuation', async () =>
   ], 'x1')
   assert.deepEqual(stopped?.reason, { kind: 'aborted', reason: { kind: 'user' } })
 })
+
+test('a result clears only its own live call, with either DSH result layout', async t => {
+  const { rt, emit, stop } = await start()
+  t.after(stop)
+  const id = 'dm-a'
+  await emit(id, 'turn/start', { turn: 1 })
+  for (const callId of ['a', 'b', 'c']) await emit(id, 'tool/call', { callId, name: 'list_bots', arguments: '{}' })
+  const active = () => [...rt.live.get(id).calls.keys()]
+  await emit(id, 'tool/result', { message: { role: 'tool', toolCallId: 'b', content: [] } })
+  assert.deepEqual(active(), ['a', 'c'])
+  await emit(id, 'tool/result', { message: { toolCallId: 'b' } })
+  await emit(id, 'tool/result', { message: {} })
+  assert.deepEqual(active(), ['a', 'c'])
+  await emit(id, 'tool/result', { callId: 'a' })
+  assert.deepEqual(active(), ['c'])
+  await emit(id, 'tool/result', { message: { toolCallId: 'c', isError: true } })
+  assert.deepEqual(active(), [])
+})

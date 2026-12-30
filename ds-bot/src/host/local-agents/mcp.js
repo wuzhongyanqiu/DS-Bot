@@ -1,6 +1,6 @@
 // The loopback MCP server: one per CLI session, Streamable HTTP on 127.0.0.1
-// with a random port and a per-session bearer token. It serves only the DS
-// Bot team tools; every call is handed to the adapter, which emits it as a
+// with a random port and a per-session bearer token. It serves only tools
+// authorized for this session. The adapter emits each one as a
 // DSH tool call and answers here once the result arrives.
 import { createServer } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
@@ -159,6 +159,11 @@ export class LoopbackMcp {
   // tools/call answers on an SSE stream: progress notifications keep the agent
   // patient while DSH runs the call, then the result arrives on the same stream.
   serveCall({ id, params }, response) {
+    if (typeof params?.name !== 'string' || !this.binding.tools().some(tool => tool.name === params.name)) {
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Tool unavailable in this session' } }))
+      return
+    }
     const callId = `mcp-${randomUUID()}`
     const progressToken = params?._meta?.progressToken ?? callId
     response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
@@ -168,7 +173,7 @@ export class LoopbackMcp {
       settle: (result) => {
         clearInterval(timer)
         this.calls.delete(callId)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }], isError: result.isError === true } })
+        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }, ...(result.images ?? [])], isError: result.isError === true } })
         response.end()
       },
       cancel: () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -544,3 +544,75 @@ test('room-chat keeps two group_relay calls that start at the same seq apart by 
   ])
 })
 
+
+test('historical private links and stored files require the right chat, including the legacy text route', async t => {
+  const { ctx, rt, history, call, stop } = start()
+  t.after(stop)
+  const { chief, writer } = await team(call)
+  const sessionId = rt.chatOf(chief)
+  const other = rt.chatOf(writer.id)
+  const root = join(rt.teamFolder(), 'reports')
+  mkdirSync(root, { recursive: true })
+  const formats = [['图 1.svg', '<svg onload="alert(1)"/>'], ['报告.html', '<script>throw 1</script>'], ['数据.json', '{"ok":true}']]
+  const links = formats.map(([name, text]) => {
+    const path = join(root, name)
+    writeFileSync(path, text)
+    return '[view](file://' + encodeURI(path) + ')'
+  })
+  const file = await ctx.get('attachments').saveFile({ name: 'stored.txt', data: Buffer.from('stored') })
+  const first = user(1, 'input')
+  first.data.content.push({ type: 'file', attachment: file })
+  const reply = { seq: 2, time: 2, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: links.join('\n') }] } } }
+  history[sessionId] = [first, reply]
+  const original = JSON.stringify(history)
+  const { items } = (await call('chat', { botId: chief })).value
+  const files = items.flatMap(item => item.files ?? [])
+  for (const [name, text] of [...formats, ['stored.txt', 'stored']]) {
+    const ref = files.find(f => f.name === name)
+    assert.ok(ref, name)
+    const { attachmentId } = ref
+    const result = await call('chat-file', { sessionId, attachmentId })
+    assert.equal(result.value.mime, 'application/octet-stream')
+    assert.equal(Buffer.from(result.value.data, 'base64').toString(), text)
+    assert.equal((await call('file-text', { file: ref })).value.text, text)
+    assert.equal((await call('chat-file', { sessionId: other, attachmentId })).ok, false)
+    assert.equal((await call('file-text', { sessionId: other, file: ref })).ok, false)
+    assert.equal((await call('file-text', { file: { attachmentId } })).ok, false)
+  }
+  assert.equal(JSON.stringify(history), original)
+  rt.state.exchangeTurns[sessionId] = [1]
+  assert.equal((await call('chat-file', { sessionId, link: join(root, formats[0][0]) })).ok, false)
+})
+
+test('phone downloads reject paths outside the visible reply and changes between chunks', async t => {
+  const { rt, history, call, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const sessionId = rt.chatOf(chief)
+  const root = rt.teamFolder()
+  mkdirSync(join(root, 'repo', '.git'), { recursive: true })
+  const file = name => join(root, name)
+  const big = file('large.txt')
+  writeFileSync(big, Buffer.alloc(1600000, 97))
+  const outside = join(rt.home, 'outside.md')
+  writeFileSync(outside, 'outside')
+  symlinkSync(outside, file('unsafe.md'))
+  linkSync(outside, file('hard.md'))
+  const code = file('code.md')
+  const unlisted = file('user.md')
+  const hidden = file('repo/data.json')
+  const sensitive = file('settings.json')
+  for (const p of [code, unlisted, hidden, sensitive]) writeFileSync(p, '{}')
+  const blocked = [outside, file('unsafe.md'), file('hard.md'), hidden, sensitive, root + '/repo/../large.txt']
+  const link = path => '[test](' + path + ')'
+  const text = [big, ...blocked].map(link).join(' ') + ' `' + link(code) + '`'
+  history[sessionId] = [user(1, link(unlisted)), { seq: 2, time: 2, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text }] } } }]
+  const read = (link, more) => call('chat-file', { sessionId, link, ...more })
+  for (const path of [...blocked, unlisted, code]) assert.equal((await read(path)).ok, false, path)
+  const part = (await read(big)).value
+  assert.ok(part.next > 0)
+  const next = { offset: part.next, hash: part.hash }
+  assert.equal((await read(big, next)).value.next, null)
+  writeFileSync(big, Buffer.alloc(1600000, 98))
+  assert.equal((await read(big, next)).ok, false)
+})

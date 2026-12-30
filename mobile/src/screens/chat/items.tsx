@@ -9,15 +9,16 @@ import { Avatar } from '../../ui/marks.tsx'
 import type { Bot } from '../../connection.ts'
 import { imPlatform } from '../../../../ds-bot/src/shared/im-platforms.js'
 import { inkColor, radius, type as typeScale, useTheme, type Palette } from '../../ui/tokens.ts'
-import { Markdown, hasBlockContent } from './markdown.tsx'
+import { ChatLinks, Markdown, hasBlockContent } from './markdown.tsx'
+import { readChatFile } from '../../team/chat-file.ts'
 import { useTeam } from '../../team/context.tsx'
 import { ViewCard } from './view.tsx'
 import { handoffTitleOf, relayReplyText, roundEventText, settledQuestionPicks, stripLongNote, type RelayReplyData, type SettledQuestionData } from './settled.ts'
 import { viewAnswerText } from 'deep-view/core'
 
-export interface ImageRef { attachmentId: string; mime?: string; name?: string }
+export interface ImageRef { href?: string; attachmentId: string; mime?: string; name?: string }
 
-export interface FileRef { name: string; bytes?: number; attachmentId?: string }
+export interface FileRef { href?: string; name: string; bytes?: number; attachmentId?: string }
 
 export type { SettledQuestionData }
 
@@ -86,6 +87,13 @@ const dataUri = (value: unknown) => `data:${(value as { mime?: string })?.mime ?
 // bubble at min(width%, 100% - 40); flat layout draws Bot text full width.
 export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessionId, open, onToggle, onLongPress, onOpenFile, onRetry, stamp, author, admin }: { item: ChatItem; p: Palette; flat: boolean; maxWidth: number | string; inRoom: boolean; sessionId?: string; open?: boolean; onToggle?: () => void; stamp?: string; author?: Bot; admin?: boolean; onLongPress?: (text: string) => void; onOpenFile?: (file: { name: string; attachmentId?: string }) => void; onRetry?: (localId: string, discard?: boolean) => void }) {
   const { dark } = useTheme()
+  const view = useContext(PhotoViewerCtx)
+  const links = new Map<string, () => void>()
+  for (const file of item.files ?? []) if (file.href && onOpenFile) links.set(file.href, () => onOpenFile(file))
+  const refs = item.imageRefs ?? []
+  if (sessionId) refs.forEach((ref, index) => {
+    if (ref.href) links.set(ref.href, () => view({ sessionId, refs, index }))
+  })
   const wholeFile = item.file?.attachmentId !== undefined ? item.file : item.whole?.file?.attachmentId !== undefined ? item.whole.file : undefined
   const chips = (item.files ?? []).map(file => (
     <Pressable key={file.attachmentId ?? file.name} accessibilityRole="button" onPress={() => onOpenFile?.(file)}
@@ -282,7 +290,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
             const last = bi === bodyTexts.length - 1
             return (
               <View key={bi} style={[styles.bubble, { backgroundColor: p.bubble, alignSelf: hasBlockContent(partText) || (last && hasImages) ? 'stretch' : 'flex-start', maxWidth: '100%' }]}>
-                <Markdown text={partText} p={p} textColor={p.ink} bg={p.bubble} />
+                <ChatLinks.Provider value={links}><Markdown text={partText} p={p} textColor={p.ink} bg={p.bubble} /></ChatLinks.Provider>
                 {last && hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={sessionId!} p={p} /> : null}
                 {last ? chips : null}
                 {last ? fullMessageLink : null}
@@ -306,7 +314,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     return (
       <Pressable onLongPress={longPress} style={{ alignSelf: 'stretch', marginVertical: 4 }}>
         {name}
-        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.main} /> : null}
+        {bodyTexts.length > 0 ? <ChatLinks.Provider value={links}><Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.main} /></ChatLinks.Provider> : null}
         {hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={sessionId!} p={p} /> : null}
         {chips}
         {fullMessageLink}
@@ -318,7 +326,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     <Pressable onLongPress={longPress} style={{ alignSelf: 'flex-start', maxWidth, width: wide ? maxWidth : undefined }}>
       {name}
       <View style={[styles.bubble, { backgroundColor: p.bubble, maxWidth: '100%' }]}>
-        {bodyTexts.length > 0 ? <Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.bubble} /> : null}
+        {bodyTexts.length > 0 ? <ChatLinks.Provider value={links}><Markdown text={bodyJoined} p={p} textColor={p.ink} bg={p.bubble} /></ChatLinks.Provider> : null}
         {hasImages ? <ImageGrid refs={item.imageRefs!} sessionId={sessionId!} p={p} /> : null}
         {chips}
         {fullMessageLink}
@@ -450,7 +458,7 @@ function useImages(sessionId: string, refs: ImageRef[]): ImageState[] {
 
 // The original of the photo open in the viewer; the preview shows until it arrives.
 function useOriginal(sessionId: string, ref: ImageRef | undefined): string | undefined {
-  const { call } = useTeam()
+  const { call, hello } = useTeam()
   const key = ref === undefined ? undefined : `${sessionId}:${ref.attachmentId}`
   const [uri, setUri] = useState<string | undefined>(undefined)
   useEffect(() => {
@@ -459,7 +467,10 @@ function useOriginal(sessionId: string, ref: ImageRef | undefined): string | und
     setUri(kept)
     if (kept !== undefined) return
     let live = true
-    call('image', { sessionId, attachmentId: ref.attachmentId })
+    const read = hello?.capabilities?.includes('chat-file')
+      ? readChatFile(call, sessionId, ref.attachmentId)
+      : call('image', { sessionId, attachmentId: ref.attachmentId })
+    read
       .then(value => {
         const next = dataUri(value)
         originals.set(key, next)

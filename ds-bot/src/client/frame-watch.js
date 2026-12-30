@@ -3,8 +3,14 @@
 // margins (our own column on the left, the Bot panel on the right).
 import { installStyles } from './styles.js'
 
-export const sidebarTrackWidth = () =>
-  typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')?.getBoundingClientRect().width ?? null
+export const sidebarTrackWidth = () => {
+  const column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')
+  if (!column) return null
+  // On a phone the shell slides its drawer offscreen. Its bounding box
+  // still has the full drawer width, but reserves no room in the flex row.
+  const position = typeof getComputedStyle === 'function' && getComputedStyle(column).position
+  return position === 'absolute' || position === 'fixed' ? 0 : column.getBoundingClientRect().width
+}
 
 // The shell frame marks itself [data-sidebar-collapsed]; null when no frame is found.
 export const dshCollapsed = () => {

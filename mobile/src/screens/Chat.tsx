@@ -2,6 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { ActivityIndicator, Dimensions, FlatList, KeyboardAvoidingView, Linking, Modal, Pressable, StyleSheet, Text, View, ScrollView, type ListRenderItem } from 'react-native'
 import { useNavigation } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import * as FileSystem from 'expo-file-system/legacy'
+import * as Sharing from 'expo-sharing'
+import { randomUUID } from 'expo-crypto'
+import { readChatFile } from '../team/chat-file.ts'
 import * as Haptics from 'expo-haptics'
 import type { Approval, Bot, Question, Room } from '../connection.ts'
 import { createChatCache } from '../team/chat-cache.ts'
@@ -207,13 +211,40 @@ export function ChatView({ bot, room, header, onMissing }: { bot?: Bot; room?: R
   const [readerTitle, setReaderTitle] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
   const [photos, setPhotos] = useState<{ sessionId: string; refs: ImageRef[]; index: number } | null>(null)
+  const [download, setDownload] = useState<{ sessionId: string; attachmentId: string } | null>(null)
+  const supportsFiles = hello?.capabilities?.includes('chat-file')
   const openFile = useCallback((file: { name: string; attachmentId?: string }) => {
-    void call('file-text', { file }).then(result => {
-      const read = result as { text?: string; truncated?: boolean } | string
+    setFileError(null)
+    const target = supportsFiles && file.attachmentId ? { sessionId, attachmentId: file.attachmentId } : null
+    if (target && !/\.(md|markdown|txt|csv|tsv|svg|html?|json)$/i.test(file.name)) {
       setReaderTitle(file.name)
-      setReaderText(typeof read === 'string' ? read : read?.text ?? '')
-    }, (failure: { code?: string; message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
-  }, [call])
+      setReaderText('')
+      setDownload(target)
+      return
+    }
+    void call('file-text', { sessionId, file }).then(result => {
+      const read = result as { text?: string; whole?: boolean } | string
+      setReaderTitle(file.name)
+      setDownload(target)
+      setReaderText(typeof read === 'string' ? read : (read?.text ?? '') + (read?.whole === false ? '…' : ''))
+    }, (failure: { message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
+  }, [call, sessionId, supportsFiles])
+  const saveFile = async () => {
+    if (!download || download.sessionId !== sessionId) return
+    try {
+      if (!FileSystem.cacheDirectory || !await Sharing.isAvailableAsync()) throw Error()
+      const file = await readChatFile(call, sessionId, download.attachmentId)
+      const folder = FileSystem.cacheDirectory + randomUUID() + '/'
+      await FileSystem.makeDirectoryAsync(folder)
+      const uri = folder + file.name
+      await FileSystem.writeAsStringAsync(uri, file.data, { encoding: FileSystem.EncodingType.Base64 })
+      // Only a second, explicit tap opens the platform save/share sheet.
+      await Sharing.shareAsync(uri, { mimeType: file.mime, dialogTitle: file.name })
+    } catch {
+      setReaderText(null)
+      setFileError(t('This file cannot be read here'))
+    }
+  }
   // One stable toggle per steps row, so a memoized row is not redrawn for a new closure.
   const toggles = useRef(new Map<string, () => void>())
   const toggleOf = (key: string) => {
@@ -386,11 +417,16 @@ export function ChatView({ bot, room, header, onMissing }: { bot?: Bot; room?: R
       <Composer name={bot?.name ?? room?.name ?? ''} running={running} canStop={canStop} canAttach={hello?.capabilities?.includes('send-images') === true} onSend={send} onStop={stop} p={p} />
       <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
         onClose={() => setMenuText(null)}
-        onSelect={() => { setReaderTitle(null); setReaderText(menuText); setMenuText(null) }} />
+        onSelect={() => { setDownload(null); setReaderTitle(null); setReaderText(menuText); setMenuText(null) }} />
       <Modal visible={readerText !== null} animationType="slide" presentationStyle="pageSheet" onRequestClose={() => setReaderText(null)}>
         <View style={[styles.reader, { backgroundColor: p.main }]}>
           <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 24, paddingBottom: 100 }}>
             {readerTitle !== null ? <Text style={[type.caption, { color: p.ink3, marginBottom: 10 }]}>{readerTitle}</Text> : null}
+            {download && download.sessionId === sessionId ? (
+              <Pressable accessibilityRole="button" onPress={() => void saveFile()} style={{ minHeight: 44, justifyContent: 'center' }}>
+                <Text style={[type.settingsRow, { color: p.accent }]}>{t('Download')}</Text>
+              </Pressable>
+            ) : null}
             <Text selectable style={[type.bubble, { color: p.ink, fontFamily: readerTitle === null || readerTitle.match(/\.(md|markdown|txt)$/i) ? undefined : 'monospace' }]}>{readerText ?? ''}</Text>
           </ScrollView>
           <Pressable accessibilityRole="button" onPress={() => setReaderText(null)} style={[styles.readerClose, { backgroundColor: p.card, borderColor: p.line, bottom: insets.bottom + 16 }]}>

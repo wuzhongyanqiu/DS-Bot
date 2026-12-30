@@ -3,9 +3,11 @@
 // a versioned handshake, group chats as display items, notices that a client which
 // was away (a phone in the background, a dropped link) reads back on its return,
 // profile photos by reference, direct memory edits, and usage totals for one Bot.
+import { chatFile, chatRefs, readChatFile, fileRefs } from './chat-files.js'
+import { imageType } from '../shared/chat-files.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
+import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, SOURCE_KIND, TEXT_SHOW_MAX } from './constants.js'
 import { PREVIEW_EDGE, previewImage } from './preview.js'
 import { relayRange } from '../shared/group-replies.js'
 import { textOf } from './text.js'
@@ -24,6 +26,7 @@ export const CAPABILITIES = [
   'state-avatar-refs',
   'avatar',
   'chat',
+  'chat-file',
   'room-chat',
   'send',
   'send-images',
@@ -112,7 +115,7 @@ export function roomItems(events, rowsOf = () => []) {
       if (source?.kind === 'user') {
         const imageBlocks = content.filter(block => block?.type === 'image' && block.attachment !== undefined)
         const imageRefs = imageBlocks.map(block => ({ attachmentId: block.attachment.attachmentId, mime: mediaOf(block.attachment), name: block.attachment.name }))
-        items.push({ id: `${seq}`, kind: 'user', text: textOf(content), ...(imageBlocks.length > 0 ? { images: imageBlocks.length, imageRefs } : {}), time: event.time ?? null })
+        items.push({ id: `${seq}`, kind: 'user', text: textOf(content), ...fileRefs(content), ...(imageBlocks.length > 0 ? { images: imageBlocks.length, imageRefs } : {}), time: event.time ?? null })
       } else if (source?.kind === 'schedule') {
         if (isScheduleChange(event.data)) continue
         items.push({ id: `${seq}`, kind: 'event', event: 'schedule', text: reminderText(textOf(content)), time: event.time ?? null })
@@ -297,6 +300,7 @@ export function install(rt) {
     }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
     const events = page.records.map(record => record.event)
     const { items, open } = roomItems(events, range => rt.groupRows?.(room.id, range.from, range.to, range.anchor) ?? [])
+    for (const item of items) chatRefs(item, part.sessionId)
     if (body.steps === true) await rt.applySteps?.(items, events, part.sessionId)
     const running = [...rt.roomProgress.entries()].filter(([, round]) => round.roomId === room.id)
     // The newest page shows what the running round has said so far, where its call sits.
@@ -357,6 +361,17 @@ export function install(rt) {
     const room = rt.roomOf(sessionId) ?? rt.roomOf(rt.pastOwners.get(sessionId)?.roomId)
     const botId = room === undefined ? rt.chatOwners.get(sessionId) ?? rt.pastOwners.get(sessionId)?.botId : undefined
     if (botId === undefined && room === undefined) throw Object.assign(new Error('Unknown session'), { code: 'bot/not-found' })
+    if (String(body.attachmentId).startsWith('link:')) {
+      const { name, bytes } = await readChatFile(rt, { sessionId, attachmentId: body.attachmentId }, roomItems)
+        .catch(() => { throw Object.assign(new Error('Unknown attachment'), { code: 'bot/not-found' }) })
+      const mime = imageType(name)
+      if (!mime) throw Object.assign(new Error('Unknown image'), { code: 'bot/not-found' })
+      if (body.preview === true) {
+        const small = await previewImage(bytes, mime).catch(() => null)
+        if (small) return { mime: 'image/jpeg', data: small.toString('base64'), preview: true }
+      }
+      return { mime, data: bytes.toString('base64') }
+    }
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) throw Object.assign(new Error('Attachments unavailable'), { code: 'bot/refused' })
     const sessions = [...new Set([
@@ -373,7 +388,10 @@ export function install(rt) {
           maxMessages: 500,
         }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
         for (const record of page.records) {
-          const content = Array.isArray(record.event?.data?.content) ? record.event.data.content : []
+          const { type, data } = record.event
+          const blocks = type === 'assistant/message' && !(rt.state.exchangeTurns[targetId] ?? []).includes(data.turn)
+            ? data.message?.content : data?.content
+          const content = Array.isArray(blocks) ? blocks : []
           for (const block of content) {
             if (block?.type === 'image' && String(block.attachment?.attachmentId) === String(body.attachmentId)) {
               const key = String(block.attachment.attachmentId)
@@ -407,6 +425,16 @@ export function install(rt) {
       case 'avatar': return avatar(body)
       case 'room-chat': return roomChat(body)
       case 'image': return image(body)
+      case 'chat-file': return chatFile(rt, body, roomItems)
+      case 'file-text': {
+        const { bytes, name } = await readChatFile(rt, { sessionId: body.sessionId, attachmentId: body.file.attachmentId }, roomItems)
+          .catch(() => { throw Object.assign(new Error('Unknown attachment'), { code: 'bot/not-found' }) })
+        if (!/\.(?:md|markdown|txt|csv|tsv|json|svg|html?)$/i.test(name)) {
+          throw Object.assign(new Error('Open this file in the mobile web chat to download it.'), { code: 'bot/refused' })
+        }
+        const text = bytes.toString('utf8')
+        return { text: text.slice(0, TEXT_SHOW_MAX), whole: text.length <= TEXT_SHOW_MAX }
+      }
       case 'usage-summary': return usageSummary(body)
       case 'memory-edit': return rt.memoryEdit({ ...memoryTarget(body), scope: body.scope, topic: body.topic, text: body.text, next: body.next })
       case 'memory-add': return rt.memoryAdd({ ...memoryTarget(body), scope: body.scope, topic: body.topic, text: body.text })

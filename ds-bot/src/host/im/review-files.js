@@ -29,8 +29,9 @@ export async function reviewRoot(rt, folder) {
   if (root && !await rt.inData(root)) return root
 }
 
-async function read(rt, root, path) {
-  if (path === root || !within(path, root) || excluded.test(relative(root, path)) || !FILE_EXTENSIONS.has(extname(path).toLowerCase())) throw new Error('Unavailable')
+// Local chat links reuse these checks, with their own allowed extensions.
+export async function readDeliveryBytes(rt, root, path, extensions = FILE_EXTENSIONS, limit = MAX_OUTBOUND_FILE_BYTES) {
+  if (path === root || !within(path, root) || excluded.test(relative(root, path)) || !extensions.has(extname(path).toLowerCase())) throw new Error('Unavailable')
   // A workspace can contain other independent projects. Don't descend into
   // a second checkout, even for a Markdown link that looks like a deliverable.
   const { handle, stat } = await openFileWithinRoot(root, path)
@@ -39,8 +40,8 @@ async function read(rt, root, path) {
       if (!within(dir, root) || await lstat(resolve(dir, '.git')).then(() => true, error => error.code !== 'ENOENT')) throw new Error('Unavailable')
     }
     if (stat.nlink !== 1 || !stat.size || await rt.inData(path)) throw new Error('Unavailable')
-    const data = await drainFileHandle(handle, stat, MAX_OUTBOUND_FILE_BYTES)
-    if (/\.(?:txt|csv|md|html?|tex|rtf)$/i.test(path)) {
+    const data = await drainFileHandle(handle, stat, limit)
+    if (/\.(?:txt|csv|tsv|md|markdown|html?|tex|rtf|svg|json)$/i.test(path)) {
       const text = data.toString('utf8')
       if (rt.redactSecrets(text) !== text || /-----BEGIN [^\n]*PRIVATE KEY-----/.test(text)) throw new Error('Unavailable')
     }
@@ -59,7 +60,7 @@ export async function collectFiles(rt, task, body) {
     try {
       const path = resolve(task.root, cleanLocalTarget(link.path))
       if (files.some(file => file.path === path)) continue
-      const data = await read(rt, task.root, path)
+      const data = await readDeliveryBytes(rt, task.root, path)
       const name = basename(path)
       if (name.length > 160 || task.total + data.length > MAX_OUTBOUND_FILE_BYTES) continue
       task.total += data.length
@@ -73,7 +74,7 @@ export async function collectFiles(rt, task, body) {
 export async function readDelivery(rt, task, index) {
   const file = task.files[index]
   if (!file || !Number.isSafeInteger(index)) throw new Error('Unavailable')
-  const data = await read(rt, task.root, file.path)
+  const data = await readDeliveryBytes(rt, task.root, file.path)
   if (digest(data) !== file.hash) throw new Error('File changed')
   return { name: file.name, data, image: file.image }
 }

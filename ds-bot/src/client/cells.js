@@ -1,6 +1,7 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { MarkdownText, MarkdownDelegateProvider, useMarkdownDelegate, writeClipboard } from './dsh-primitives.js'
+import { chatMarkdown, ChatFile } from './chat-files.js'
 import { normalizeLocalFileLinks } from './file-links.js'
 import { inkText } from './inks.js'
 import { linkMentions, mentionTarget, dayLabel, contentText, stripHeader, isHiddenTurn, isRelayContext, relaysBefore, relayPart, commRunOf, toolName, toolArgs, reminderPrompts, elapsedLabel, clockLabel, messageClock } from './text.js'
@@ -102,7 +103,9 @@ const foldArea = (body, code, codeHead, actions) => (code === undefined ? body
 function Bubble({ text, index, roster, selfId, actions, sessionId, msgKey, mentions, fold, picked, live, lead, whole }) {
   const { shown, folded, control, code, codeHead } = useFold(text, { limit: fold, whole, live })
   const key = msgKey ? `${msgKey}:${index}` : undefined
-  const body = shown === '' ? null : h(MarkdownText, { text: linkMentions(normalizeLocalFileLinks(shown), roster.bots, selfId), streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions })
+  const render = value => h(MarkdownText, { text: linkMentions(normalizeLocalFileLinks(value), roster.bots, selfId), streaming: live, labels: mdLabels(), variant: 'compact', fileMentions: mentions })
+  const mobile = sessionId && typeof window !== 'undefined' && (noHover() || window.matchMedia?.('(max-width: 760px)').matches)
+  const body = shown === '' ? null : mobile ? chatMarkdown(shown, sessionId, render) : render(shown)
   const row = useRef(null)
   // Touch has no hover: a tap on the bubble opens its tools, a tap elsewhere
   // closes them. Interactive targets keep their own meaning.
@@ -288,7 +291,9 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
   // once, in the step's first cell.
   const relays = relayPart(data, groupPart) ? relaysBefore(contexts, steps, data) : []
   const activity = groupPart === 'response' ? [] : stepActivity(data)
-  if (texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0) return h(CellEmpty)
+  const attachments = groupPart === 'reasoning' ? [] : (data.finalNode?.message?.content ?? data.message?.content ?? [])
+    .filter(block => (block.type === 'file' || block.type === 'image') && block.attachment?.attachmentId)
+  if (!attachments.length && texts.length === 0 && !reasoning && relays.length === 0 && activity.length === 0) return h(CellEmpty)
   const selfId = roster.byId[sessionId]?.id ?? sessionId
   // The flat layout heads a reply with who speaks, once per Turn: in the step that opens
   // it, in that step's reasoning part when the reasoning shows there.
@@ -315,6 +320,7 @@ export function AssistantCell({ node, groupPart, sessionId, openFile, fileMentio
       // time makes one Elapsed show settled + running.
       ...(thinking !== undefined ? { at: typeof thinking.time === 'number' ? thinking.time - (ms ?? 0) : undefined } : { ms }),
     }) : null,
+    attachments.map(({ attachment, type }) => h(ChatFile, { key: attachment.attachmentId, sessionId, attachmentId: attachment.attachmentId, name: attachment.name || (type === 'image' ? 'image.png' : t('Download')) })),
     texts.length ? h(Bubbles, { texts, roster, selfId, actions, streaming: running, sessionId, msgKey: `${sessionId}:${data.turn}:${node.key ?? data.seq ?? ''}`, useUi, mentions, openFile, fold: FOLD_HUGE, time: speaker === undefined ? data.time : undefined }) : null)
 }
 
@@ -484,14 +490,15 @@ const scrollParent = (node) => {
   return null
 }
 
-function EarlierUser({ row, actions }) {
+function EarlierUser({ row, actions, sessionId }) {
   const { shown, folded, control, code, codeHead } = useFold(row.text ?? '')
   const body = row.text && shown !== '' ? h(MarkdownText, { text: shown, labels: mdLabels(), variant: 'compact' }) : null
   const area = foldArea(body, code, codeHead, actions)
   return h('div', { className: 'bt-urow' }, h('div', { className: 'bt-ububble', 'data-folded': folded || undefined },
     control ? h('div', { className: 'bt-fold-body' }, area) : area,
     control,
-    row.images ? h('span', { className: 'bt-uimages' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null),
+    [...(row.files ?? []), ...(row.imageRefs ?? [])].map(file => h(ChatFile, { ...file, name: file.name || 'image.png', sessionId, key: file.attachmentId })),
+    row.images && !row.imageRefs?.length ? h('span', { className: 'bt-uimages' }, row.images === 1 ? t('1 image') : t('{count} images', { count: row.images })) : null),
     row.via ? h('div', { className: 'bt-utime' }, h(ViaTag, { via: row.via }), Number.isFinite(row.time) ? messageClock(row.time) : null) : null)
 }
 
@@ -608,7 +615,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi, openFile, c
 function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile, onBtwDelete }) {
   switch (row.kind) {
     case 'divider': return h(PartLine, { key, time: row.time })
-    case 'user': return h(EarlierUser, { key, row, actions })
+    case 'user': return h(EarlierUser, { key, row, actions, sessionId })
     case 'answer': return h(AnsweredReply, { key, node: { data: row } })
     // A question or view card closed without an answer on it.
     case 'closed': return row.view === undefined
@@ -617,7 +624,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
     // A display-only view replays from the blueprint the host kept on the call.
     case 'view': return h(WidgetCell, { key, sessionId, callId: row.callId, args: { text: name => name === 'title' ? row.title : undefined, value: name => name === 'view' ? row.view : undefined }, done: true, isError: false, roster, actions })
     case 'bot': {
-      const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId: useUi ? sessionId : undefined, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, openFile, fold: FOLD_HUGE })
+      const bubbles = h(Bubbles, { key, texts: row.texts, roster, selfId, actions, sessionId, msgKey: useUi ? `${sessionId}:${row.time}` : undefined, useUi, openFile, fold: FOLD_HUGE })
       const speaker = layoutOf(roster.prefs) === 'flat' ? roster.byId[selfId] : undefined
       return speaker ? h(Fragment, { key }, h(SpeakerHead, { bot: speaker, time: row.time }), bubbles) : bubbles
     }
@@ -628,7 +635,7 @@ function chatRow(row, key, { sessionId, selfId, roster, actions, useUi, openFile
       return h(GroupMessage, {
         key, bot: poster, text: row.file ? stripLongNote(row.text) : row.text, texts: row.texts, room: roster.roomsById[sessionId], roster, actions, openFile,
         msgKey: `${sessionId}:post:${row.seq ?? row.time}`, time: row.time, duration: row.duration,
-        whole: row.file ? { length: row.length, load: () => actions.fileText(row.file) } : undefined,
+        whole: row.file ? { length: row.length, load: () => actions.fileText(row.file, sessionId) } : undefined,
       })
     }
     case 'relay': {
@@ -711,7 +718,7 @@ export function TriggerCell({ node, sessionId, useRoster, useSessions, useTurnCl
         // A trigger's data carries no turn; its event seq is the one durable name of this post.
         return h(GroupMessage, {
           bot: poster, text: file ? stripLongNote(text) : text, room, roster, actions, msgKey: `${sessionId}:post:${data.seq ?? node.key}`, useUi, openFile, time: data.time,
-          whole: file ? { length: source.length, load: () => actions.fileText(file) } : undefined,
+          whole: file ? { length: source.length, load: () => actions.fileText(file, sessionId) } : undefined,
         })
       }
       if (source.role === 'report') {

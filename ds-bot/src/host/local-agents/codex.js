@@ -1,6 +1,7 @@
 // The Codex app-server engine: `codex app-server --listen stdio://`, one
 // JSON-RPC process per route that multiplexes threads. DS Bot Sessions map to
 // threads; turns stream item notifications back.
+import { randomUUID } from 'node:crypto'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { cleanEnv, spawnAgent } from './discover.js'
 import { toCodexInput } from './images.js'
@@ -185,20 +186,35 @@ export class CodexEngine {
     }
     // Codex asks before every MCP tool call under `on-request`. A refusal reads as
     // "user rejected MCP tool call", so DS Bot's own loopback server is approved
-    // here: toolsFor() already narrowed what the Bot may call. Other servers and
-    // real form elicitations keep the refusal; they are not DS Bot's to approve.
-    if (method === 'mcpServer/elicitation/request' && params?.serverName === MCP_SERVER && params?._meta?.codex_approval_kind === 'mcp_tool_call') {
-      return Promise.resolve({ action: 'accept', content: null, _meta: null })
+    // here: each tools/call is separately authorized and executed by DSH.
+    // A CLI-native server can only receive an explicit one-time approval.
+    if (method === 'mcpServer/elicitation/request' && params?._meta?.codex_approval_kind === 'mcp_tool_call') {
+      const thread = [...this.threads.values()].find(entry => !entry.dead && entry.threadId === params.threadId)
+      const decision = action => ({ action, content: null, _meta: null })
+      if (thread?.mcp && params.serverName === MCP_SERVER) return Promise.resolve(decision('accept'))
+      const tool = params._meta.tool_name
+      if (thread?.privateChat && thread.mode !== 'read-only' && thread.turnId && thread.turnId === params.turnId
+        && params.mode === 'form' && Object.keys(params.requestedSchema?.properties ?? {}).length === 0
+        && /^[a-z0-9_.-]+$/i.test(params.serverName ?? '') && /^[a-z0-9_.-]+$/i.test(tool ?? '')) {
+        return new Promise(resolve => thread.push({
+          type: 'permission', explicit: true, id: 'perm-' + randomUUID(),
+          action: 'Allow this MCP call once: ' + params.serverName + ' / ' + tool + '?',
+          options: [{ optionId: 'accept', kind: 'allow_once' }],
+          reply: value => resolve(decision(value === 'accept' ? 'accept' : 'decline')),
+        }))
+      }
     }
     return Promise.reject({ code: -32601, message: `method not found: ${method}` })
   }
 
-  async open(dshSessionId, { cwd, mcp, resumeId, mode, instructions, model }) {
+  async open(dshSessionId, { cwd, mcp, resumeId, mode, instructions, model, privateChat }) {
     const peer = await this.ensure()
     const thread = this.threadFor(dshSessionId)
     // A cold thread/resume can play history before we have sent any input.
     thread.awaitingPrompt = true
     thread.mcp = mcp
+    thread.mode = mode
+    thread.privateChat = privateChat
     if (resumeId !== undefined) {
       // A duplicate saved id must never route this Bot to another Bot's tools.
       const taken = [...this.threads.values()].some(other => other !== thread && !other.dead && other.threadId === resumeId)
@@ -214,7 +230,11 @@ export class CodexEngine {
       cwd,
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: mcpConfig(mcp) } } } : {}),
+      ...(mcp !== undefined ? { config: {
+        mcp_servers: { [MCP_SERVER]: mcpConfig(mcp) },
+        // Only this private thread needs an answer before the turn ends.
+        ...(privateChat ? { 'features.send_message_to_user_async': true, 'features.defer_async_user_messaging': false } : {}),
+      } } : {}),
     }
     thread.resumed = false
     if (thread.threadId !== undefined) {
@@ -238,6 +258,9 @@ export class CodexEngine {
     }
     const reply = await peer.request('thread/start', { ...params, ...(instructions ? { developerInstructions: instructions } : {}) }, { timeout: 60_000 })
     thread.threadId = reply?.thread?.id ?? reply?.threadId
+    // Only a fresh server-side thread can recycle its entire id space.
+    const prefix = JSON.stringify([dshSessionId, thread.threadId]).slice(0, -1) + ','
+    for (const key of this.completed) if (key.startsWith(prefix)) this.completed.delete(key)
     return thread
   }
 
@@ -247,8 +270,18 @@ export class CodexEngine {
     await this.peer?.request('thread/inject_items', { threadId: thread.threadId, items: [{ type: 'developerMessage', text }] }, { timeout: 15_000 }).catch(() => {})
   }
 
-  async prompt(thread, blocks, { signal, effort }) {
+  prompt(thread, blocks, options) {
+    const start = this.startTurn(thread, blocks, options).finally(() => {
+      if (thread.starting === start) thread.starting = undefined
+    })
+    thread.starting = start
+    return start
+  }
+
+  async startTurn(thread, blocks, { signal, effort }) {
     const peer = await this.ensure()
+    signal?.throwIfAborted()
+    if (thread.dead || this.threads.get(thread.dshSessionId) !== thread) throw new Error('The Codex thread closed.')
     const early = []
     thread.earlyNotices = early
     try {
@@ -257,7 +290,9 @@ export class CodexEngine {
         input: toCodexInput(blocks),
         // The app-server takes the level per turn and keeps it for the next ones.
         ...(effort === undefined ? {} : { effort }),
-      }, { signal, timeout: 0 })
+      // Keep the start acknowledgement available for a concurrent Stop.
+      // Interrupt requires the actual turn id, never the last known one.
+      }, { timeout: 30_000 })
       thread.turnId = reply?.turn?.id ?? reply?.id
       thread.awaitingPrompt = false
     } finally {
@@ -269,15 +304,20 @@ export class CodexEngine {
     return thread.turnId
   }
 
-  async steer(thread, input) {
+  async steer(thread, input, { signal } = {}) {
+    if (thread.starting) await thread.starting
+    signal?.throwIfAborted()
     const expectedTurnId = thread.turnId
-    if (expectedTurnId === undefined || this.peer === undefined) throw new Error('The Codex turn has already ended.')
+    if (!expectedTurnId || thread.dead || !this.peer || this.threads.get(thread.dshSessionId) !== thread) throw new Error('The Codex turn has already ended.')
     const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
-    await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: toCodexInput(blocks) }, { timeout: 15_000 })
+    const result = await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: toCodexInput(blocks) }, { signal, timeout: 15_000 })
+    if (result?.turnId !== undefined && result.turnId !== expectedTurnId) throw new Error('Unexpected Codex turn.')
   }
 
-  cancel(thread) {
-    this.peer?.request('turn/interrupt', { threadId: thread.threadId, turnId: thread.turnId }, { timeout: 15_000 }).catch(() => {})
+  async cancel(thread) {
+    if (thread.starting) await thread.starting.catch(() => {})
+    if (!thread.turnId || thread.dead) return
+    return this.peer?.request('turn/interrupt', { threadId: thread.threadId, turnId: thread.turnId }, { timeout: 15_000 }).catch(() => {})
   }
 
   // A shared app-server can retain a loaded thread and ignore new MCP

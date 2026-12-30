@@ -42,7 +42,7 @@ function makeAdapter({ records = {}, preset = 'workspace-write', acp = FIXTURES.
     record: sessionId => records[sessionId],
     saveRecord: (sessionId, record) => { records[sessionId] = record },
     presetFor: () => preset,
-    cwdFor: async () => mkdtempSync(join(tmpdir(), 'dsb-cwd-')),
+    cwdFor: async id => records[id]?.cwd ?? mkdtempSync(join(tmpdir(), 'dsb-cwd-')),
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
     toolsFor: () => [{ name: 'message_bot', description: 'Message another Bot', parameters: { type: 'object', properties: { bot: { type: 'string' }, text: { type: 'string' } } } }],
   })
@@ -1049,4 +1049,27 @@ test('draining done after an idle close does not crash on queued prompts', async
   const chunks = await collect(adapter.drain(live, {}))
   assert.deepEqual(chunks.finish, { kind: 'stop' })
   assert.deepEqual(live.queue, ['queued user message'])
+})
+
+test('Codex reopens in the current session folder and refreshes a changed permission preset', async t => {
+  const records = {}
+  const adapter = makeAdapter({ records })
+  t.after(() => adapter.dispose())
+  const messages = [user('input1', 'check')]
+  const run = () => collect(adapter.stream(options('private', messages, { provider: 'local-codex-cli' })))
+  await run()
+  const first = adapter.live.get('private').engineSession
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-cwd-move-'))
+  adapter.deps.cwdFor = async () => cwd
+  messages.push(user('input2', 'after move'))
+  await run()
+  assert.equal(records.private.cwd, cwd)
+  const second = adapter.live.get('private').engineSession
+  assert.notEqual(first, second)
+  assert.equal(second.resumed, false)
+  adapter.deps.presetFor = () => 'read-only'
+  messages.push(user('input3', 'after permission change'))
+  await run()
+  assert.notEqual(second, adapter.live.get('private').engineSession)
+  assert.equal(adapter.live.get('private').engineSession.mode, 'read-only')
 })

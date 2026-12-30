@@ -95,11 +95,16 @@ export function install(rt) {
   // The provider status is volatile, but it rides in the view payload: the poll
   // only re-sends the view after a new revision, so a status change must save.
   const setProviderStatus = (next) => {
-    if (next.state === providerStatus.state && next.name === providerStatus.name && next.message === providerStatus.message) return
+    if (next.shared === providerStatus.shared && next.state === providerStatus.state && next.name === providerStatus.name && next.message === providerStatus.message) return
     providerStatus = next
     void rt.save().catch(error => rt.warn('ds-bot: computer-use status not saved: %s', error))
   }
   let mountedByUs = false
+  // DSH Desktop can already own the macOS provider. Share only its
+  // existing agent-scoped tools, never its app grants or lifecycle.
+  let sharedAccess
+  const sharedReady = () => sharedAccess && service('cuaAccess') === sharedAccess
+    && service('computerUse')?.providerName === 'dsh-cua'
   let registryFiber
   let providerFiber
   let ensuring
@@ -174,6 +179,15 @@ export function install(rt) {
         if (stopped || !enabled()) return
         const existing = service('computerUse').providerName
         if (existing !== undefined && !mountedByUs) {
+          const access = service('cuaAccess')
+          if (process.platform === 'darwin' && existing === 'dsh-cua' && typeof access?.systemStatus === 'function'
+            && typeof access?.applications === 'function') {
+            sharedAccess = access
+            setProviderStatus({ state: 'ready', name: existing, shared: true })
+            refreshComputer()
+            return
+          }
+          sharedAccess = undefined
           setProviderStatus({ state: 'occupied', name: String(existing) })
           return
         }
@@ -206,6 +220,7 @@ export function install(rt) {
   async function unmountProvider() {
     const fiber = providerFiber
     providerFiber = undefined
+    sharedAccess = undefined
     mountedByUs = false
     if (fiber) await Promise.resolve().then(() => fiber.dispose()).catch(() => {})
     if (service('computerUse')?.providerName === undefined && registryFiber === undefined) {
@@ -227,10 +242,12 @@ export function install(rt) {
     .map(schema => schema.name).filter(name => isComputerTool(name))
   const maskable = agent => {
     const id = agent?.session?.id ?? agent?.id
-    if (enabled() !== true || providerStatus.state !== 'ready') return false
+    if (enabled() !== true || providerStatus.state !== 'ready' || (sharedAccess && !sharedReady())) return false
     const bot = rt.botOf(rt.selfOf(id))
-    return bot !== undefined && rt.isBotSession(id) && levelOf(bot) !== 'off'
+    return bot !== undefined && !bot.isolation && rt.isBotSession(id) && levelOf(bot) !== 'off'
   }
+  rt.canUseComputer = agent => maskable(agent)
+    && (!sharedAccess || ctx.tools.schemas(agent).some(tool => tool.name === 'cua'))
   const isBotAt = id => rt.botOf(rt.selfOf(id)) !== undefined && rt.isBotSession(id)
   const handoffDef = () => handoffTool
   // Every agent gets one application record: 'allow' means the tools and the
@@ -256,6 +273,7 @@ export function install(rt) {
     held.mode = want
     if (want === 'leave') return
     if (want === 'allow') {
+      if (sharedAccess && !rt.canUseComputer(agent)) return
       const def = handoffDef()
       if (def !== undefined && typeof agent.ctx.tools?.register === 'function') {
         try { held.handoffLift = agent.ctx.tools.register(def) } catch {}
@@ -731,6 +749,9 @@ export function install(rt) {
     if (!isBotAt(sessionId)) {
       return { kind: 'deny', reason: 'Only Bots on the team can use the computer.' }
     }
+    if (sharedAccess && (!sharedReady() || call.provider !== 'cua' || !rt.canUseComputer(exec.agent))) {
+      return { kind: 'deny', reason: 'This session does not have Computer Use.' }
+    }
     if (providerStatus.state === 'occupied') return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
     const level = levelOf(bot)
     if (!levelAllows(level, call.kind)) {
@@ -983,7 +1004,7 @@ export function install(rt) {
     text: (context) => {
       const id = context?.agent?.id ?? context?.agent?.session?.id
       const bot = rt.botOf(rt.selfOf(id))
-      if (bot === undefined || !rt.isBotSession(id) || !enabled() || providerStatus.state !== 'ready' || levelOf(bot) === 'off') return ''
+      if (bot === undefined || !rt.canUseComputer(context.agent)) return ''
       const level = levelOf(bot)
       return [
         '## Using the computer',
@@ -1090,7 +1111,7 @@ export function install(rt) {
     // all — the guard above is what enforces a revoke. What applications() can
     // reach is the provider's saved/session-wide decision records, matched by
     // executable path (or by name when the record carries no path).
-    if (access !== undefined && typeof access.applications === 'function' && typeof access.revoke === 'function') {
+    if (!sharedAccess && access !== undefined && typeof access.applications === 'function' && typeof access.revoke === 'function') {
       try {
         const state = await access.applications()
         const wantedPath = grant?.path ?? recorded?.path

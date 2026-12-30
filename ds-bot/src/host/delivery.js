@@ -182,11 +182,17 @@ export function install(rt) {
   // A message a Bot sends past MESSAGE_INLINE_MAX goes as a DSH file: it is stored once,
   // not in every Session it reaches, and the model reads it with its file tools when it
   // needs it. Undefined when this DSH cannot store files.
+  // Older clients do not send a session for a long post. Only resolve
+  // attachments we actually handed out, never an arbitrary client ref.
+  const recentLong = new Map()
+  rt.longPost = id => recentLong.get(id)
   async function attachLong(text, name) {
     if (text.length <= MESSAGE_INLINE_MAX) return { text, files: [] }
     try {
       const file = await ctx.get?.('attachments')?.saveFile({ data: new TextEncoder().encode(text), name })
       if (file === undefined) return undefined
+      recentLong.set(file.attachmentId, file)
+      if (recentLong.size > 256) recentLong.delete(recentLong.keys().next().value)
       // The file stays verbatim, so a line past what the read tool shows needs another way.
       const wide = text.split('\n').some(line => line.length > READ_LINE_MAX)
       const note = `[A long message: ${text.length} characters. Its start is below; all of it is in the attached file. Read the file before you act on it.${wide ? ` Some lines are longer than the ${READ_LINE_MAX} characters the read tool shows of a line; read those with a shell command.` : ''}]`
