@@ -31,6 +31,7 @@ const fakeAdapter = ({ buttons = true } = {}) => {
       return {
         send: async (chat, body) => {
           sent.push({ chat, ...body })
+          if (adapter.sendGate) await adapter.sendGate
           const next = fails.shift()
           if (next !== undefined) throw next
           return { messageId: sent.length }
@@ -997,6 +998,38 @@ test('WeCom answers only standalone status checks from the running direct owner,
   assert.deepEqual(notes, checks)
   await ping('还在吗', 'media', { images: [{ mediaType: 'image/png', data: 'aQ==' }] })
   assert.equal(s.prompts.at(-1).content[1].type, 'image')
+  assert.equal(s.fake.sent.length, 5)
+})
+
+test('WeCom keeps pending status checks across a burst from the same private owner only', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  const seen = []
+  s.rt.codexProgress = () => ({ remember: question => seen.push(question) })
+  const check = (text, messageId) => s.fake.handlers.onMessage({
+    chat: { key: 'one', kind: 'direct' }, sender: { id: 'one' }, text, messageId,
+  })
+  const questions = ['怎么样了？', '还在吗', '回我一下！', '卡住了吗？']
+  const pending = Promise.withResolvers()
+  s.fake.sendGate = pending.promise
+  try {
+    for (const question of questions) await check(question, question)
+    await s.open(2)
+    await check(questions[0], questions[0])
+  } finally { pending.resolve() }
+  await s.flush()
+  assert.deepEqual(seen, questions)
+  assert.equal(s.fake.sent.length, 4)
+  const held = Promise.withResolvers()
+  s.fake.sendGate = held.promise
+  try {
+    await check('还在吗', 'while active')
+    await check('回我一下', 'behind')
+    s.emitEvent('a', 'user/message', { source: { kind: 'user' } })
+    await s.open(3)
+  } finally { held.resolve() }
+  await s.flush()
+  assert.deepEqual(seen, questions)
   assert.equal(s.fake.sent.length, 5)
 })
 

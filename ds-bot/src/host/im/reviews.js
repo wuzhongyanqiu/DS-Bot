@@ -207,6 +207,11 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
           owners.set(id, null)
           return
         }
+        // A new instruction can be claimed while earlier status replies
+        // still await delivery. Keep their scope only for an unbroken owner.
+        if (prev?.checks && valid(prev) && prev.connId === task.connId
+          && prev.chat.key === task.chat.key && prev.sender === task.sender
+          && prev.target.botId === task.target.botId) task.checks = prev.checks
         owners.set(id, task)
         active.set(id, task)
         task.status = 'running'
@@ -287,11 +292,16 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const id = task.session
     const live = rt.live.get(id)
     const turn = live?.turn
-    const current = () => active.get(id) === task && visible(task, turn)
+    const checks = task.checks ??= []
+    const current = () => {
+      const owner = active.get(id)
+      return owner?.checks === checks && visible(owner, turn)
+    }
     if (!current()) return false
     if (messageId) {
-      if (task.checks?.includes(messageId)) return true
-      task.checks = [...(task.checks ?? []).slice(-31), messageId]
+      if (checks.includes(messageId)) return true
+      checks.push(messageId)
+      if (checks.length > 32) checks.shift()
     }
     const codex = rt.codexProgress?.(id)
     const now = Date.now()
