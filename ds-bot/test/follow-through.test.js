@@ -630,6 +630,62 @@ test('a withdrawal while recovery opens the inbox cannot be sent from the startu
   assert.deepEqual(second.agentOf('b').calls.map(message => message.source.exchangeId), [pending.source.exchangeId])
 })
 
+test('recovery rechecks withdrawals and live inboxes after preparing a resend', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const home = freshHome(t)
+  const first = await start(home)
+  for (const message of ['Withdrawn', 'Already here', 'Still pending']) {
+    await first.tool('message_bot', { to: 'Writer', message, when: 'queue' }, 'a')
+  }
+  const [withdrawn, waiting, pending] = first.agentOf('b').calls
+  await first.stop()
+
+  const second = await start(home)
+  const prepare = rt.ensureCapabilities
+  let attempts = 0
+  rt.ensureCapabilities = async (id) => {
+    await prepare(id)
+    if (id !== 'b') return
+    attempts += 1
+    if (attempts === 1) {
+      for (const listener of second.ctx.listeners.get('agent/inbox/discarded')) listener({ message: withdrawn })
+    }
+    if (attempts === 2) second.agentOf(id).inbox.nextStep.push(waiting)
+  }
+  t.mock.timers.tick(3000)
+  await settle(() => second.agentOf('b').calls.some(message => message.source.exchangeId === pending.source.exchangeId))
+  assert.deepEqual(second.agentOf('b').calls.map(message => message.source.exchangeId), [pending.source.exchangeId])
+  assert.deepEqual(rt.unreadOf('b').map(args => args.exchangeId), [waiting.source.exchangeId, pending.source.exchangeId])
+  assert.equal(rt.state.works[waiting.source.exchangeId].late, undefined)
+})
+
+for (const phase of ['opening the inbox', 'preparing delivery']) {
+  test(`a group session retired while ${phase} never sends its recovered work to a private or stale session`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const home = freshHome(t)
+    const first = await start(home)
+    await rt.deliver({ toId: 'b', sessionId: 'gb', role: 'room', roomId: 'r1', text: 'Group only', exchangeId: 'group-only' })
+    await first.stop()
+
+    const second = await start(home)
+    const retire = () => rt.retireGroupSession(rt.roomOf('r1'), 'b')
+    const method = phase === 'opening the inbox' ? 'resolveAgent' : 'ensureCapabilities'
+    const original = rt[method]
+    rt[method] = async (id) => {
+      const result = await original(id)
+      if (id === 'gb') retire()
+      return result
+    }
+    let settled = false
+    rt.settleRoomBatches = async () => { settled = true }
+    t.mock.timers.tick(3000)
+    await settle(() => settled)
+    assert.equal(rt.groupOwners.has('gb'), false)
+    assert.deepEqual([second.agentOf('b').calls.length, second.agentOf('gb').calls.length], [0, 0])
+    assert.deepEqual(rt.unreadOf('gb').map(args => args.exchangeId), ['group-only'])
+  })
+}
+
 test('a queued request kept over a restart is sent again however old, and the asker is told it was late', async (t) => {
   const home = freshHome(t)
   const first = await start(home)

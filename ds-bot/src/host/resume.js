@@ -304,11 +304,20 @@ export function install(rt) {
     const waiting = new Set([...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])].map(message => message.source?.exchangeId))
     for (const item of fresh) {
       const { args } = item
-      if (waiting.has(args.exchangeId) || retired?.has(item)) continue
-      // A request that waited through a restart reaches its target late: the work
-      // it is for is marked, so the answer that comes back says so.
-      if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
-      await deliver({ ...args, sessionId: sessionFor(sessionId, args), steer: false, resent: true })
+      // Never fall back to a private chat if the group Session disappeared
+      // while its inbox was opening. Leave a moved target for later recovery.
+      const current = () => !stopped && rt.readOnly() === undefined && !retired?.has(item)
+        && sessionFor(sessionId, args) === target && rt.isBotSession(target) && rt.selfOf(target) === args.toId
+        && (args.role !== 'room' || (args.roomId && rt.groupOwners.get(target)?.roomId === args.roomId))
+      if (waiting.has(args.exchangeId) || !current()) continue
+      const beforeResend = (live) => {
+        const same = message => message.source?.exchangeId === args.exchangeId
+        if (!current() || live.inbox?.nextStep?.some(same) || live.inbox?.nextTurn?.some(same)) return false
+        // Only a request actually sent again gets a late-arrival notice.
+        if (args.role === 'request' || args.role === 'stopped') rt.lateWork?.(args.exchangeId)
+        return true
+      }
+      await deliver({ ...args, sessionId: target, steer: false, resent: true }, beforeResend)
         .catch(error => rt.warn('ds-bot: sending again what %s was sent failed: %s', sessionId, error))
     }
   }
