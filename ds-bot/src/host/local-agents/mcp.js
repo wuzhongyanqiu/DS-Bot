@@ -171,17 +171,15 @@ export class LoopbackMcp {
     const entry = {
       progress: 0,
       settle: (result) => {
+        // Stop can fail the stream and resolve the pending tool in the
+        // same tick. A second write after end emits an async stream error.
+        if (!this.calls.delete(callId)) return
         clearInterval(timer)
-        this.calls.delete(callId)
+        if (response.destroyed || response.writableEnded) return
         send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: result.text }, ...(result.images ?? [])], isError: result.isError === true } })
         response.end()
       },
-      cancel: () => {
-        clearInterval(timer)
-        this.calls.delete(callId)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'the call was cancelled' }], isError: true } })
-        response.end()
-      },
+      cancel: () => entry.settle({ text: 'the call was cancelled', isError: true }),
     }
     const timer = setInterval(() => {
       entry.progress += 1

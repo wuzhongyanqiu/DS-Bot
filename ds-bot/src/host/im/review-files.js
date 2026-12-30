@@ -52,8 +52,12 @@ export async function readDeliveryBytes(rt, root, path, extensions = FILE_EXTENS
   }
 }
 
+export function reviewLinks(body) {
+  return [...extractLocalMarkdownImages(body), ...extractLocalMarkdownFiles(body, CHAT_EXTENSIONS)].sort((a, b) => a.start - b.start)
+}
+
 export async function collectFiles(rt, task, body, seq) {
-  const links = [...extractLocalMarkdownImages(body), ...extractLocalMarkdownFiles(body, CHAT_EXTENSIONS)].sort((a, b) => a.start - b.start)
+  const links = reviewLinks(body)
   const absolute = new Map(chatLinks(body).map(link => [link.start, link]))
   const files = task.files
   const start = files.length

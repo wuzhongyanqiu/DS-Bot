@@ -95,6 +95,70 @@ test('Codex replays before turn completion stay suppressed across an idle close 
   assert.deepEqual(replacement.events.map(e => e.text), ['one'])
 })
 
+test('private progress counts native calls and carries answered checks only on the next real input', async () => {
+  const { engine, thread, send, end } = capture()
+  const requests = []
+  engine.peer = { request: async (method, params) => { requests.push([method, params]) } }
+  thread.turnId = 'turn'
+  assert.equal(engine.progress(thread), undefined)
+  thread.privateChat = true
+  const tool = { type: 'mcpToolCall', id: 't', tool: 'not for chat', arguments: 'not for chat' }
+  send('item/started', tool, 'old')
+  assert.equal(engine.progress(thread).toolSince, undefined)
+  send('item/started', tool)
+  const first = engine.progress(thread)
+  assert.ok(Number.isFinite(first.toolSince))
+  assert.ok(!JSON.stringify(first).includes('not for chat'))
+  send('item/started', { type: 'commandExecution', id: 'c' })
+  send('item/completed', tool)
+  assert.ok(engine.progress(thread).toolSince)
+  send('item/completed', { type: 'commandExecution', id: 'c' })
+  const status = engine.progress(thread)
+  assert.equal(status.toolSince, undefined)
+  assert.ok(Number.isFinite(status.lastToolAt))
+  status.remember('怎么样了？')
+  assert.equal(requests.length, 0)
+  await engine.steer(thread, 'new instruction')
+  assert.equal(requests.length, 1)
+  const [[method, params]] = requests
+  assert.equal(method, 'turn/steer')
+  assert.equal(params.threadId, thread.threadId)
+  assert.match(params.input[0].text, /怎么样了？/)
+  assert.equal(params.input[1].text, 'new instruction')
+  await engine.steer(thread, 'another')
+  assert.deepEqual(requests[1][1].input, [{ type: 'text', text: 'another' }])
+  status.remember('还在吗')
+  end()
+  status.remember('stale')
+  assert.equal(engine.progress(thread), undefined)
+  assert.equal(requests.length, 2)
+  engine.ensure = async () => engine.peer
+  engine.peer.request = async (_, p) => {
+    assert.equal(p.input.length, 2)
+    assert.match(p.input[0].text, /还在吗/)
+    assert.doesNotMatch(p.input[0].text, /stale|怎么样了/)
+    assert.equal(p.input[1].text, 'next')
+    return { turn: { id: 'next' } }
+  }
+  await engine.startTurn(thread, [{ type: 'text', text: 'next' }], {})
+})
+
+test('only identified completed private async answers qualify for immediate delivery', () => {
+  const { events, thread, send, complete } = capture()
+  thread.turnId = 'turn'
+  const asyncReply = { delivery: 'async', phase: 'final_answer' }
+  complete('group', 'a', 'turn', asyncReply)
+  thread.privateChat = true
+  send('item/started', { type: 'agentMessage', text: 'early', id: 'b', ...asyncReply })
+  complete('note', 'b', 'turn', { ...asyncReply, phase: 'commentary' })
+  complete('untracked', undefined, 'turn', asyncReply)
+  complete('missing turn', 'd', null, asyncReply)
+  complete('final', 'c')
+  complete('early', 'b', 'turn', asyncReply)
+  complete('early', 'b', 'turn', asyncReply)
+  assert.deepEqual(events.filter(e => e.delivery === 'async').map(e => e.text), ['early'])
+})
+
 test('a cold resume cannot replay the previous turn into the next prompt', async () => {
   const engine = new CodexEngine(route, {}, {})
   const pushes = []

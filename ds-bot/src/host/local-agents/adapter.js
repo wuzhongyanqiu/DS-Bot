@@ -271,6 +271,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   stopTurn(live, reason) {
     live.steered?.clear()
     live.steering = undefined
+    if (live.spec?.kind === 'codex') {
+      // An aborted drain can leave an unresolved next() or buffered output.
+      // Neither belongs to the next prompt on this same CLI thread.
+      live.events.length = 0
+      live.waiters.length = 0
+    }
     live.state = 'idle'
     live.armIdle?.()
     live.queue.length = 0
@@ -558,7 +564,8 @@ export class LocalAgentAdapter extends LlmAdapter {
         && remaining.some(message => message.source?.kind === 'user')) {
         promptBlocks.unshift({ type: 'text', text: FOLLOW_UP })
       }
-      this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, userPriority)
+      this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, userPriority,
+        privateCodex ? remaining.map(m => m.source?.rpcId).filter(Boolean) : [])
       if (sentInstructions) live.promptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (freshCli || sentInstructions)) live.promptHash = promptHash
@@ -619,17 +626,19 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (!this.deps.privateChat?.(live.sessionId) || !live.pending.size) return
     const blocks = []
     const ids = []
+    const rpcIds = []
     for (const message of rt.privateSteers?.(live.sessionId) ?? []) {
       if (live.steered.has(message.id)) continue
       if (!message.id || !message.content?.every(block => block.type === 'text')) break
       const text = textOf(message.content)
       if (!visibleText(text)) break
       ids.push(message.id)
+      if (message.source?.rpcId) rpcIds.push(message.source.rpcId)
       blocks.push({ type: 'text', text: rt.redactSecrets?.(text) ?? text })
     }
     if (!ids.length) return
     for (const id of ids) live.steered.add(id)
-    this.steerCodex(live, [{ type: 'text', text: FOLLOW_UP }, ...blocks])
+    this.steerCodex(live, [{ type: 'text', text: FOLLOW_UP }, ...blocks], undefined, undefined, rpcIds)
   }
 
   endCodexStep(id) {
@@ -639,7 +648,7 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // Keep input ordered even when turn/completed beats the steer response.
   // A rejected steer belongs to the next prompt; it cannot fail the active job.
-  steerCodex(live, blocks, signal, effort) {
+  steerCodex(live, blocks, signal, effort, rpcIds = []) {
     const session = live.engineSession
     const generation = live.pumpToken
     const active = () => live.pumpToken === generation && !live.dead && !signal?.aborted && live.engineSession === session && live.state !== 'idle'
@@ -648,12 +657,20 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (live.queue.length === 0) {
         try {
           await live.engine.steer(session, blocks, { signal })
-          if (active() && live.steered.size && live.state === 'suspended') live.receivedAt = Date.now()
-          return
-        } catch {
+        } catch (error) {
           if (!active()) return
+          if (error?.deliveryUnknown) {
+            live.push({ type: 'activity', own: true, text: '▸ Codex input delivery is uncertain. No automatic retry.' })
+            for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, false)
+            return
+          }
           live.push({ type: 'activity', own: true, text: '▸ Codex could not steer this turn. Follow-up queued.' })
+          live.queue.push({ blocks, effort })
+          return
         }
+        if (active() && live.steered.size && live.state === 'suspended') live.receivedAt = Date.now()
+        if (active()) for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, true)
+        return
       }
       live.queue.push({ blocks, effort })
     }
@@ -666,12 +683,12 @@ export class LocalAgentAdapter extends LlmAdapter {
   // ends, inside the same stream). The prompt request itself stays open for
   // the whole turn (ACP session/prompt ends when the agent's turn does), so it
   // is sent but not awaited; a send failure lands in the queue as an error.
-  sendInput(live, input, signal, effort, userPriority = false) {
+  sendInput(live, input, signal, effort, userPriority = false, rpcIds) {
     const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
     const text = typeof input === 'string' ? input : blocksText(blocks)
     if (live.state !== 'idle') {
       if (live.spec.kind === 'codex') {
-        this.steerCodex(live, blocks, signal, effort)
+        this.steerCodex(live, blocks, signal, effort, rpcIds)
         return
       }
       if (live.spec.kind === 'acp') {
@@ -712,6 +729,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     let index = 0
     let textBuf = ''
     let textIndex = -1
+    let answerIndex = 0
     let thinkBuf = ''
     let thinkIndex = -1
     // Open text and reasoning stay open in parallel; each closes when it has to.
@@ -767,6 +785,12 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           textBuf += event.text
           yield { type: 'text-delta', index: textIndex, text: event.text }
+          if (live.spec?.kind === 'codex' && event.text.trim()) {
+            if (event.delivery === 'async' && !live.dead && !options.signal?.aborted) {
+              this.deps.rt?.publishCodexReply?.(live.sessionId, answerIndex, event.text)
+            }
+            answerIndex++
+          }
           break
         }
         case 'thought':

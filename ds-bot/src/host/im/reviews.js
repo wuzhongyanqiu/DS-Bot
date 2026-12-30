@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { chatLinks } from '../../shared/chat-files.js'
 import { readReplyLink } from '../chat-files.js'
-import { beginDiff, collectFiles, finishDiff, readDelivery, reviewRoot, reviewText } from './review-files.js'
+import { beginDiff, collectFiles, finishDiff, readDelivery, reviewLinks, reviewRoot, reviewText } from './review-files.js'
 
 const LIFE = 24 * 60 * 60 * 1000
 const MAX = 32
 const command = /^(?:\/(help|review|files|status|diff|file)(?:\s+(\d{1,3}))?|(帮助|验收|文件|进度|改动)\s*(\d{1,3})?)$/i
 const aliases = { 帮助: 'help', 验收: 'review', 文件: 'files', 进度: 'status', 改动: 'diff' }
+// Match the whole text only. A qualification, another instruction or media
+// belongs to the ordinary user-input path.
+const statusQuestion = /^(?:怎么样了|现在怎么样了|还在吗|回我一下|卡住了吗|进度怎么样了?|进展如何|到哪一步了|做到哪了|有进展吗|还在跑吗)[？?！!。…]*$/u
 const unavailable = () => new Error('Review unavailable')
 
 // Volatile by design. A device receives the same public answer as a paired direct
@@ -15,6 +18,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   const tasks = new Map()
   const active = new Map()
   const owners = new Map()
+  const steps = new Map()
   let cached
   const forgetFile = () => {
     clearTimeout(cached?.timer)
@@ -125,7 +129,12 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
 
   async function start(conn, msg, target, content) {
     if (conn.platform !== 'wecom' || msg.chat.kind !== 'direct' || !allowed(target)) return false
+    const first = content[0]
+    const control = first?.type === 'text' && /^(?:\/(queue|steer)\s+|(排队|插话)(?:[：:]\s*|\s+))([\s\S]+)$/i.exec(first.text)
+    const queueOnly = !!control && (control[1]?.toLowerCase() === 'queue' || control[2] === '排队')
+    if (control) content = [{ ...first, text: control[3] }, ...content.slice(1)]
     const task = create(conn, msg, target)
+    task.confirmSteer = !!control && !queueOnly
     try {
       task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
       if (task.root && rt.workDirOf(target)) task.baseline = await beginDiff(task.root).catch(() => undefined)
@@ -136,7 +145,8 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
           other.baseline = task.baseline = undefined
         }
       }
-      await rt.sendUser({ sessionId: target.botId, content, requestId: 'im:wecom:review:' + task.id })
+      await rt.sendUser({ sessionId: target.botId, content, requestId: 'im:wecom:review:' + task.id, queueOnly })
+      if (queueOnly && task.status === 'queued') queue(task, { text: say('已按你的选择排队，将在后续回合处理。', 'Queued for a later turn as requested.') })
       return true
     } catch (error) {
       expire(task)
@@ -144,9 +154,45 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     }
   }
 
+  const visible = (task, turn) => valid(task) && directAllowed(task) && turn !== undefined
+    && rt.live.get(task.session)?.turn === turn && rt.chatOwners.get(task.session) === task.target.botId
+    && !rt.groupOwners.has(task.session) && !(rt.state.exchangeTurns?.[task.session] ?? []).includes(turn)
+
+  function steerResult(id, rpcId, confirmed) {
+    const prefix = 'im:wecom:review:'
+    if (typeof rpcId !== 'string' || !rpcId.startsWith(prefix)) return
+    const task = tasks.get(rpcId.slice(prefix.length))
+    if (task?.session !== id || !valid(task) || (confirmed && !task.confirmSteer)) return
+    task.confirmSteer = false
+    queue(task, { text: confirmed
+      ? say('当前 Codex 回合已接收插话，模型可能仍在处理上一步。', 'Codex accepted the input. The model may still be finishing its previous step.')
+      : say('插话是否送达尚未确认。为避免重复执行，未自动重发，请先核对结果。', 'Delivery is uncertain. Check the result before resending. No automatic retry.') })
+  }
+
+  // Only a contiguous prefix can move ahead of assistant/message. Local files
+  // need the persisted sequence for file access, so keep them and all
+  // subsequent blocks on the ordinary ordered path.
+  function publishAsync(id, index, body) {
+    const task = active.get(id)
+    const step = steps.get(id)
+    if (!step || step.posted.length !== index || !visible(task, step.turn)) return
+    if (body.length > 96000 || reviewLinks(body).length || chatLinks(body).length) return
+    publish(task, body)
+    step.posted.push(body)
+  }
+
   function event(session, event) {
     const id = session.id
     const source = event.data?.source
+    if (event.type === 'step/start' && rt.chatOwners.has(id)) {
+      steps.set(id, { turn: event.data.turn, step: event.data.step, posted: [] })
+    }
+    if (event.type === 'assistant/message') {
+      const step = steps.get(id)
+      steps.delete(id)
+      if (step && step.turn === event.data.turn && step.step === event.data.step) return step.posted
+    }
+    if (['step/end', 'turn/start', 'turn/end', 'assistant/attempt'].includes(event.type)) steps.delete(id)
     if (event.type === 'turn/start' && !active.has(id)) owners.delete(id)
     if (event.type === 'user/message' && source?.kind === 'user') {
       const prev = active.get(id)
@@ -180,6 +226,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
       if (/^[\w.-]{1,64}$/.test(name)) task.steps = [...task.steps.slice(-11), name]
     }
     if (event.type === 'tool/result') {
+      task.lastToolAt = Date.now()
       // Extract aggregate test counts only. Command lines, logs, reasoning and
       // environmental details never go to the review device.
       const content = event.data?.message?.content
@@ -201,6 +248,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   }
 
   function publish(task, body, seq) {
+    task.lastAnswerAt = Date.now()
     const prepared = task.pending.then(async () => {
       if (task.mirror) task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
       if (!valid(task)) return
@@ -233,14 +281,63 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     return true
   }
 
+  // Project only operational facts. The work view can also contain model
+  // text, tool arguments, file names and approval details.
+  function progress(task, question, messageId) {
+    const id = task.session
+    const live = rt.live.get(id)
+    const turn = live?.turn
+    const current = () => active.get(id) === task && visible(task, turn)
+    if (!current()) return false
+    if (messageId) {
+      if (task.checks?.includes(messageId)) return true
+      task.checks = [...(task.checks ?? []).slice(-31), messageId]
+    }
+    const codex = rt.codexProgress?.(id)
+    const now = Date.now()
+    const elapsed = at => now - at < 1000 ? '不到 1 秒' : Math.floor((now - at) / 1000) + ' 秒'
+    const call = [...(live.calls?.values() ?? [])].at(-1)
+    const since = call?.since ?? codex?.toolSince
+    const step = steps.get(id)?.step
+    const parts = []
+    if (question?.startsWith('还在吗')) parts.push('在')
+    if (question?.startsWith('回我一下')) parts.push('收到')
+    if (rt.waitsForApproval?.(id)) parts.push('正在等待你的审批')
+    else if (rt.state.questions?.[id]) parts.push('正在等待你回答问题')
+    else {
+      if (question?.startsWith('卡住了吗')) parts.push('仅凭耗时还不能判断是否卡住')
+      parts.push(Number.isFinite(since) ? '工具调用中，已用' + elapsed(since) : '本轮仍在进行，正在等待下一条结果')
+    }
+    if (Number.isSafeInteger(step)) parts.push('当前步骤 ' + step)
+    if (Number.isFinite(live.since)) parts.push('本轮已用' + elapsed(live.since))
+    const lastTool = Math.max(task.lastToolAt ?? 0, codex?.lastToolAt ?? 0)
+    if (task.lastAnswerAt > lastTool) parts.push('距上次生成答复' + elapsed(task.lastAnswerAt))
+    else if (lastTool) parts.push('距上次工具返回' + elapsed(lastTool))
+    const text = parts.join('。') + '。'
+    queue(task, {
+      text, valid: current,
+      after: () => { if (question && current()) codex?.remember?.(question) },
+    })
+    return true
+  }
+
   async function handle(conn, msg, body) {
+    if (conn.platform !== 'wecom') return false
     const match = command.exec(body)
-    if (!match || conn.platform !== 'wecom') return false
+    const check = !match && body.length <= 64 && statusQuestion.test(body)
+    if (msg.chat.kind === 'direct' && (check || body === '进度' || (body === '/status' && language().startsWith('zh')))) {
+      // A newer instruction can still be in the inbox during a long tool.
+      // Report the running task, without replacing its owner or file choices.
+      const latestTask = latest(conn, msg, false)
+      const running = latestTask && active.get(latestTask.session)
+      if (running && mine(running, conn, msg) && progress(running, check ? body : undefined, msg.messageId)) return true
+    }
+    if (!match) return false
     const op = match[1]?.toLowerCase() ?? aliases[match[3]]
     const number = match[2] ?? match[4]
     const reply = text => enqueue(conn, msg.chat.key, { chat: msg.chat, text })
     if (op === 'help') {
-      reply(say('单聊可发「进度」「验收」「改动」「文件」「文件 1」。发 /stop 停止当前工作。请让 Bot 用 Markdown 链接列出交付物。', 'In a direct chat use /status, /review, /diff, /files, /file 1 or /stop. Ask the Bot for Markdown links to deliverables.'))
+      reply(say('单聊可发「进度」「验收」「改动」「文件」「文件 1」。直接发消息可插话，用 /steer 内容 可获取接收确认，/queue 内容 可排队，/stop 请求停止。请让 Bot 用 Markdown 链接列出交付物。', 'In a direct chat use /status, /review, /diff, /files or /file 1. Send directly to steer, /steer text for confirmation, /queue text to wait or /stop to interrupt. Ask the Bot for Markdown links to deliverables.'))
       return true
     }
     const task = latest(conn, msg, op === 'file' || op === 'files')
@@ -307,5 +404,5 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const task = owners.get(id)
     return valid(task) && task.connId === conn.id && task.chat.key === key
   }
-  return { event, answer, mirror, pick, accepts, start, handle, request, remove, sweep }
+  return { event, answer, mirror, pick, accepts, start, handle, request, remove, sweep, publishAsync, steerResult }
 }

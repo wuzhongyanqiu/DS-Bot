@@ -78,7 +78,9 @@ async function setup(t, { start, steer, tool } = {}) {
 }
 
 test('four private steers reach the same live Codex turn, with answers streamed before completion', async t => {
-  const { agent, of, events, finish, text, pushes } = await setup(t)
+  const { agent, of, events, finish, text, pushes, rt } = await setup(t)
+  const posted = []
+  rt.publishCodexReply = (sessionId, index, body) => posted.push([sessionId, index, body])
   const followups = ['one', 'two', 'three', 'four'].map(input)
   for (const [i, message] of followups.entries()) {
     agent.steer(message)
@@ -87,6 +89,8 @@ test('four private steers reach the same live Codex turn, with answers streamed 
     assert.equal(of('turn/steer')[i].expected, 'id-1')
     text('answer-' + i)
     await until(() => pushes.some(frame => frame.includes('answer-' + i)))
+    await until(() => posted.length === i + 1)
+    assert.deepEqual(posted[i], ['private', 0, 'answer-' + i])
     assert.equal(events('turn/end').length, 0)
   }
   text('original-complete')
@@ -118,7 +122,7 @@ for (const race of [false, true]) {
     const { agent, of, finish, events } = await setup(t, { steer: async work => {
       if (race) work.finish()
       await delay(20)
-      throw new Error('not available')
+      throw Object.assign(new Error('not available'), { code: -32600 })
     } })
     agent.steer(input('retry-me'))
     await until(() => of('turn/steer').length === 1)
@@ -144,6 +148,67 @@ test('withdrawal and explicit queue stay out of steer, Stop cancels without repl
   await until(() => agent.status === 'idle')
   assert.equal(of('turn/interrupt').length, 1)
   assert.equal(of('turn/start').length, 1)
+})
+
+test('a completed turn beating a positive steer reply cannot start another generation', async t => {
+  const { agent, of, events } = await setup(t, { steer: async work => {
+    work.text('answer')
+    work.finish()
+    await delay(30)
+  } })
+  agent.steer(input('correct the current task'))
+  await until(() => agent.status === 'idle')
+  assert.equal(of('turn/steer').length, 1)
+  assert.equal(of('turn/start').length, 1)
+  assert.equal(events('assistant/message').flatMap(e => e.data.message.content).filter(b => b.text === 'answer').length, 1)
+})
+
+test('a missing acknowledgement cannot replay a change after the original turn completes', async t => {
+  const { agent, of, finish, rt } = await setup(t, { steer: async () => { throw new Error('turn/steer timed out') } })
+  const reports = []
+  rt.codexSteerResult = (...args) => reports.push(args)
+  agent.steer(createUserMessage({ content: [{ type: 'text', text: 'write one change' }], source: { kind: 'user', rpcId: 'request' } }))
+  await until(() => reports.length > 0)
+  assert.deepEqual(reports, [['private', 'request', false]])
+  finish()
+  await until(() => agent.status === 'idle')
+  assert.equal(of('turn/start').length, 1)
+  assert.equal(of('turn/steer').length, 1)
+})
+
+test('user Stop interrupts during a bridged call, settles once and ignores old notices after resuming', async t => {
+  const held = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  let runs = 0
+  const tool = {
+    name: 'pause_here', description: 'Hold a call', parameters: { type: 'object', properties: {} }, output,
+    async execute() { runs++; started.resolve(); await held.promise; return 'late-result' },
+  }
+  const { agent, of, adapter, events, finish, text } = await setup(t, { tool })
+  const { mcp, engine } = adapter.live.get('private')
+  const response = fetch(mcp.url, {
+    method: 'POST', headers: { authorization: 'Bearer ' + mcp.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: tool.name, arguments: {} } }),
+  }).then(r => r.text())
+  try {
+    await started.promise
+    agent.cancel({ kind: 'user' })
+    await until(() => of('turn/interrupt').length === 1)
+    assert.equal(events('tool/result').length, 0)
+    const wire = await response
+    assert.equal(wire.match(/"isError":true/g)?.length, 1)
+  } finally { held.resolve() }
+  await until(() => agent.status === 'idle')
+  agent.followup(input('new work'))
+  await until(() => of('turn/start').length === 2)
+  engine.onNotice('turn/completed', { threadId: 'test', turn: { id: 'id-1', status: 'interrupted' } })
+  text('new result')
+  finish()
+  await until(() => agent.status === 'idle')
+  assert.equal(runs, 1)
+  assert.equal(of('turn/interrupt').length, 1)
+  assert.equal(of('turn/start').length, 2)
+  assert.equal(events('assistant/message').flatMap(e => e.data.message.content).filter(b => b.text === 'new result').length, 1)
 })
 
 test('private text reaches Codex during execute and cannot answer or repeat the call', async t => {

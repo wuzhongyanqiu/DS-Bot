@@ -907,6 +907,177 @@ async function fileChat(t) {
   return { ...s, folder, desktop, conn, history, reply, wait, ask, tap, deliveries, link }
 }
 
+async function liveReview(t) {
+  const s = await fileChat(t)
+  const turn = 8
+  s.emitEvent('a', 'turn/start', { turn })
+  const open = async step => {
+    await s.ask('follow-up ' + step)
+    const { requestId: rpcId, content } = s.prompts.at(-1)
+    s.emitEvent('a', 'step/start', { turn, step })
+    s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId }, content })
+    return rpcId
+  }
+  const commit = (step, texts) => {
+    const data = { turn, step, message: { content: texts.map(text => ({ type: 'text', text })) } }
+    const seq = 500 + step
+    s.history.set(seq, { type: 'assistant/message', data, seq })
+    s.emitEvent('a', 'assistant/message', data, seq)
+  }
+  return { ...s, open, commit, early: (i, body) => s.rt.publishCodexReply('a', i, body) }
+}
+
+test('WeCom private controls keep normal instructions, confirm steering on acceptance and queue only on request', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  const controls = ['/queue next', '排队：later', '/steer replace', '插话：correct', '停止后再检查', '排队处理这个问题']
+  for (const q of controls) await s.ask(q)
+  const submitted = s.prompts.slice(1)
+  assert.deepEqual(submitted.map(p => p.mode), ['queue', 'queue', 'steer', 'steer', 'steer', 'steer'])
+  assert.deepEqual(submitted.map(p => p.content[0].text), ['next', 'later', 'replace', 'correct', ...controls.slice(4)])
+  await s.flush()
+  assert.equal(s.fake.sent.length, 2)
+  s.rt.codexSteerResult('b', submitted[2].requestId, true)
+  s.rt.codexSteerResult('a', submitted[2].requestId, true)
+  s.rt.codexSteerResult('a', submitted[2].requestId, true)
+  s.rt.codexSteerResult('a', submitted[4].requestId, true)
+  s.rt.codexSteerResult('a', submitted[5].requestId, false)
+  await s.flush()
+  assert.equal(s.fake.sent.length, 4)
+  assert.match(s.fake.sent[2].text, /已接收|accepted/)
+  assert.match(s.fake.sent[3].text, /未自动重发|No automatic retry/)
+  let stops = 0
+  s.rt.stopChat = async id => { assert.equal(id, 'a'); stops++; return true }
+  await s.ask('停止当前任务')
+  await s.ask('/stop')
+  assert.equal(stops, 2)
+  await s.flush()
+  assert.match(s.fake.sent.at(-1).text, /可能仍在运行|may still be running/)
+  assert.equal(s.prompts.length, 7)
+})
+
+test('WeCom answers only standalone status checks from the running direct owner, without replacing its task', async t => {
+  const s = await liveReview(t)
+  await s.open(3)
+  const [original] = await s.rt.reviewRequest({ op: 'list' })
+  const notes = []
+  s.rt.codexProgress = () => ({ remember: q => notes.push(q) })
+  const live = s.rt.live.get('a')
+  live.since = Date.now() - 198000
+  live.step = 'private thought'
+  const ping = (text, messageId, extra) => s.fake.handlers.onMessage({
+    chat: { key: 'one', kind: 'direct' }, sender: { id: 'one' }, text, messageId, ...extra,
+  })
+  const checks = ['怎么样了？', '还在吗', '回我一下！', '卡住了吗？']
+  await ping(checks[0], 'same')
+  await ping(checks[0], 'same')
+  s.emitEvent('a', 'tool/call', { callId: 'id', name: 'private_tool', arguments: 'private arguments' })
+  await ping(checks[1], 'second')
+  s.emitEvent('a', 'tool/result', { callId: 'id', message: { content: [{ type: 'text', text: 'private result' }] } })
+  await ping(checks[2], 'third')
+  await ping(checks[3], 'fourth')
+  await s.wait(() => notes.length >= 4)
+  assert.deepEqual(notes, checks)
+  assert.equal(s.prompts.length, 1)
+  assert.deepEqual(await s.rt.reviewRequest({ op: 'list' }), [original])
+  const replies = s.fake.sent.map(m => m.text)
+  assert.equal(replies.length, 4)
+  assert.match(replies[0], /当前步骤 3.*本轮已用19\d 秒/)
+  assert.match(replies[1], /工具调用中/)
+  assert.match(replies[2], /距上次工具返回/)
+  assert.match(replies[3], /不能判断/)
+  assert.doesNotMatch(replies.join(''), /private|follow-up|排队|queued/i)
+  const mixed = ['怎么样了？继续测试', '还在吗，先停一下', '回我一下结果', '卡住了吗？\n改用方案二']
+  for (const q of mixed) await s.ask(q)
+  assert.deepEqual(s.prompts.slice(1).map(p => p.content[0].text), mixed)
+  s.rt.waitsForApproval = id => id === 'a'
+  await s.ask('进度')
+  await s.wait(() => s.fake.sent.length === 5)
+  assert.match(s.fake.sent[4].text, /等待你的审批/)
+  assert.deepEqual(notes, checks)
+  await ping('还在吗', 'media', { images: [{ mediaType: 'image/png', data: 'aQ==' }] })
+  assert.equal(s.prompts.at(-1).content[1].type, 'image')
+  assert.equal(s.fake.sent.length, 5)
+})
+
+test('WeCom never sends a live status to another chat, a revoked sender or from a hidden turn', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  const notes = []
+  s.rt.codexProgress = () => ({ remember: text => notes.push(text) })
+  s.conn.chats.group = { kind: 'group', target: { botId: 'a' } }
+  await s.fake.handlers.onMessage({ chat: { key: 'group', kind: 'group' }, sender: { id: 'one' }, text: '怎么样了', mentioned: true })
+  s.rt.state.exchangeTurns.a = [8]
+  await s.ask('卡住了吗')
+  assert.deepEqual(s.prompts.slice(1).map(p => p.content[0].text), ['怎么样了', '卡住了吗'])
+  s.rt.state.exchangeTurns.a = []
+  s.conn.paired = []
+  await s.ask('还在吗')
+  await s.flush()
+  assert.ok(!s.fake.sent.some(m => /本轮|工具调用|审批/.test(m.text)))
+  assert.deepEqual(notes, [])
+})
+
+test('WeCom posts async citations and text before commit, then numbers a retained screenshot once', async t => {
+  const s = await liveReview(t)
+  const path = join(s.desktop, 'local capture.png')
+  writeFileSync(path, Buffer.from('89504e470d0a1a0a', 'hex'))
+  s.conn.chats.group = { kind: 'group', target: { botId: 'a' } }
+  await s.open(1)
+  const citation = 'See [reference](https://example.org/guide.html#usage).'
+  const plain = 'The check passed.'
+  const screenshot = s.link(path, true)
+  const bodies = () => s.fake.sent.map(m => m.text)
+  s.early(0, citation)
+  s.early(1, plain)
+  s.early(2, screenshot)
+  await s.wait(() => bodies().length >= 2)
+  assert.deepEqual(bodies(), [citation, plain])
+  assert.equal(s.deliveries().length, 0)
+  s.commit(1, [citation, plain, screenshot])
+  await s.wait(() => s.fake.sent.some(m => m.buttons))
+  assert.equal(s.fake.sent.length, 3)
+  assert.match(bodies()[2], /1\. local capture\.png/)
+  assert.doesNotMatch(bodies()[2], /Desktop/)
+  await s.ask('文件 1')
+  await s.wait(() => s.deliveries().length === 1)
+  assert.equal(s.deliveries()[0].image, 'local capture.png')
+  assert.ok(s.fake.sent.every(m => m.chat.key === 'one'))
+})
+
+test('WeCom suppresses only the posted positions, keeps equal answers and respects visibility and owner changes', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  s.early(0, 'yes')
+  s.early(0, 'yes')
+  s.early(1, 'yes')
+  s.commit(1, ['yes', 'yes', 'yes'])
+  await s.wait(() => s.fake.sent.length >= 3)
+  assert.deepEqual(s.fake.sent.map(m => m.text), ['yes', 'yes', 'yes'])
+  await s.open(2)
+  s.rt.state.exchangeTurns.a = [8]
+  s.early(0, 'hidden')
+  s.commit(2, ['hidden'])
+  s.rt.state.exchangeTurns.a = []
+  await s.open(3)
+  s.early(0, '[file](result.pdf)')
+  s.early(1, 'must wait behind file')
+  await s.flush()
+  assert.equal(s.fake.sent.length, 3)
+  s.commit(3, ['[file](result.pdf)', 'must wait behind file'])
+  await s.wait(() => s.fake.sent.length === 5)
+  assert.equal(s.fake.sent[4].text, 'must wait behind file')
+  await s.open(4)
+  s.emitEvent('a', 'user/message', { source: { kind: 'user' } })
+  s.early(0, 'other owner')
+  await s.open(5)
+  s.conn.paired = []
+  s.early(0, 'revoked')
+  s.commit(5, ['revoked'])
+  await s.flush()
+  assert.equal(s.fake.sent.length, 5)
+})
+
 test('WeCom offers retained private reply files on resume and mid-tool, only on explicit selection', async t => {
   const s = await fileChat(t)
   const image = join(s.desktop, '示意 图.png')

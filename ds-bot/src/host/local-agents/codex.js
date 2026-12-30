@@ -7,6 +7,20 @@ import { cleanEnv, spawnAgent } from './discover.js'
 import { toCodexInput } from './images.js'
 
 const RECENT_COMPLETIONS = 512
+const TOOL_ITEMS = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch', 'imageGeneration'])
+
+// Injecting even a history-only user item during a final response can
+// schedule another model request. Carry acknowledged checks on a real input.
+function userInput(thread, blocks) {
+  const input = toCodexInput(blocks)
+  const checks = thread.answeredChecks
+  thread.answeredChecks = undefined
+  if (input.length && thread.privateChat && checks && checks.id === thread.threadId) {
+    const quoted = checks.questions.map(q => '“' + q + '”').join(', ')
+    input.unshift({ type: 'text', text: 'Earlier status checks already answered by the host: ' + quoted + '. Do not repeat the status. The new input follows.\n\n' })
+  }
+  return input
+}
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
@@ -126,6 +140,14 @@ export class CodexEngine {
         const item = params?.item ?? {}
         if (thread === undefined || thread.awaitingPrompt) break
         if (params.turnId && thread.turnId && params.turnId !== thread.turnId) break
+        // Native tools do not appear in DSH's tool/call list. Keep only
+        // timestamps for the running turn, never arguments, text or output.
+        if (thread.privateChat && thread.turnId && params.turnId === thread.turnId && item.id && TOOL_ITEMS.has(item.type)) {
+          if (method === 'item/started') {
+            thread.toolStarts ??= new Map()
+            if (!thread.toolStarts.has(item.id)) thread.toolStarts.set(item.id, Date.now())
+          } else if (thread.toolStarts?.delete(item.id)) thread.lastToolAt = Date.now()
+        }
         if (item.type === 'agentMessage' || item.type === 'agent_message') {
           // A start snapshot can already contain the entire async message.
           // Only the completed item owns the text, including any streamed deltas.
@@ -133,7 +155,11 @@ export class CodexEngine {
           if (!this.firstCompletion(thread, params.turnId ?? thread.turnId, item)) break
           if (item.phase === 'commentary') {
             if (!this.engine.groupQuery) thread.push({ type: 'activity', own: true, text: '▸ ' + item.text.replaceAll('\n', '\n▸ ') })
-          } else thread.push({ type: 'text', text: item.text })
+          } else {
+            const early = item.delivery === 'async' && item.phase === 'final_answer' && thread.privateChat
+              && thread.turnId && params.turnId === thread.turnId && typeof item.id === 'string' && item.id
+            thread.push({ type: 'text', text: item.text, ...(early ? { delivery: 'async' } : {}) })
+          }
         } else if (item.type === 'reasoning') thread.push({ type: 'thought', text: (item.content ?? []).join('') || item.text || '' })
         else if (method === 'item/started' && item.type !== undefined) thread.push({ type: 'activity', text: `▸ ${activityOf(item)}`, own: item.type === 'mcpToolCall' && item.server === 'dsbot' })
         else if (method === 'item/completed' && item.type !== undefined) thread.push({ type: 'heartbeat' })
@@ -149,6 +175,8 @@ export class CodexEngine {
         if (id !== undefined && thread.turnId !== undefined && id !== thread.turnId) break
         if (!this.firstCompletion(thread, id)) break
         thread.turnId = undefined
+        thread.toolStarts = thread.lastToolAt = undefined
+        if (turn.status !== 'completed') thread.answeredChecks = undefined
         thread.awaitingPrompt = true
         if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed') })
         else thread.push({ type: 'done', reason: 'stop' })
@@ -280,14 +308,16 @@ export class CodexEngine {
 
   async startTurn(thread, blocks, { signal, effort }) {
     const peer = await this.ensure()
+    if (thread.interrupting) await thread.interrupting
     signal?.throwIfAborted()
     if (thread.dead || this.threads.get(thread.dshSessionId) !== thread) throw new Error('The Codex thread closed.')
     const early = []
+    thread.toolStarts = thread.lastToolAt = undefined
     thread.earlyNotices = early
     try {
       const reply = await peer.request('turn/start', {
         threadId: thread.threadId,
-        input: toCodexInput(blocks),
+        input: userInput(thread, blocks),
         // The app-server takes the level per turn and keeps it for the next ones.
         ...(effort === undefined ? {} : { effort }),
       // Keep the start acknowledgement available for a concurrent Stop.
@@ -304,20 +334,55 @@ export class CodexEngine {
     return thread.turnId
   }
 
+  progress(thread) {
+    const turn = thread?.turnId
+    const current = () => turn && thread.threadId && thread.privateChat && !thread.dead && thread.turnId === turn
+      && this.threads.get(thread.dshSessionId) === thread
+    if (!current()) return
+    return {
+      toolSince: [...(thread.toolStarts?.values() ?? [])].at(-1),
+      lastToolAt: thread.lastToolAt,
+      remember: question => {
+        if (!current()) return
+        const id = thread.threadId
+        if (thread.answeredChecks?.id !== id) thread.answeredChecks = { id, questions: [] }
+        const { questions } = thread.answeredChecks
+        questions.push(question)
+        if (questions.length > 16) questions.shift()
+      },
+    }
+  }
+
   async steer(thread, input, { signal } = {}) {
     if (thread.starting) await thread.starting
     signal?.throwIfAborted()
     const expectedTurnId = thread.turnId
     if (!expectedTurnId || thread.dead || !this.peer || this.threads.get(thread.dshSessionId) !== thread) throw new Error('The Codex turn has already ended.')
     const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
-    const result = await this.peer.request('turn/steer', { threadId: thread.threadId, expectedTurnId, input: toCodexInput(blocks) }, { signal, timeout: 15_000 })
-    if (result?.turnId !== undefined && result.turnId !== expectedTurnId) throw new Error('Unexpected Codex turn.')
+    const params = { threadId: thread.threadId, expectedTurnId, input: userInput(thread, blocks) }
+    if (thread.privateChat) params.clientUserMessageId = randomUUID()
+    let result
+    try {
+      result = await this.peer.request('turn/steer', params, { signal, timeout: 15_000 })
+    } catch (error) {
+      // An explicit refusal is safe to carry across the turn boundary.
+      // Loss of the acknowledgement after dispatch is not a refusal.
+      if (Number.isInteger(error?.code) || signal?.aborted) throw error
+      throw Object.assign(new Error('Unconfirmed Codex input', { cause: error }), { deliveryUnknown: true })
+    }
+    if (result?.turnId !== undefined && result.turnId !== expectedTurnId) throw Object.assign(new Error('Unexpected Codex turn.'), { deliveryUnknown: true })
   }
 
   async cancel(thread) {
+    thread.answeredChecks = undefined
     if (thread.starting) await thread.starting.catch(() => {})
+    if (thread.interrupting) return thread.interrupting
     if (!thread.turnId || thread.dead) return
-    return this.peer?.request('turn/interrupt', { threadId: thread.threadId, turnId: thread.turnId }, { timeout: 15_000 }).catch(() => {})
+    const turnId = thread.turnId
+    thread.turnId = undefined
+    thread.awaitingPrompt = true
+    thread.interrupting = this.peer?.request('turn/interrupt', { threadId: thread.threadId, turnId }, { timeout: 15_000 }).catch(() => {})
+    try { await thread.interrupting } finally { thread.interrupting = undefined }
   }
 
   // A shared app-server can retain a loaded thread and ignore new MCP

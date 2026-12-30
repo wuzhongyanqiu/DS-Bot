@@ -291,6 +291,10 @@ export function install(rt) {
     engineNameOf: ref => (isLocalAgentRef(ref) ? adapter.providerInfo(splitRef(ref).provider).name : `the model ${ref}`),
     steerReceipts: () => Object.fromEntries([...adapter.live].filter(([, l]) => l.receivedAt && l.state === 'suspended').map(([id, l]) => [id, l.receivedAt])),
     wakeCodexStep: id => adapter.wakeCodexStep(id) || engineOfBot(rt.botOf(rt.selfOf(id))) === 'local-codex-cli',
+    codexProgress: id => {
+      const live = adapter.live.get(id)
+      if (live?.spec.kind === 'codex' && !live.dead && live.state !== 'idle') return live.engine.progress?.(live.engineSession)
+    },
     endCodexStep: id => adapter.endCodexStep(id),
     closeLocalAgentSession: (sessionId, reason) => adapter.closeSession(sessionId, reason),
     localAgentBadge: (ref) => {

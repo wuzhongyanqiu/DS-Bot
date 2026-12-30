@@ -261,6 +261,23 @@ export function install(rt) {
     return disposers
   }
 
+  // The model stream has already closed during a bridged tool. Listen to
+  // the loop's own cancel signal so Stop need not wait for tool/result.
+  ctx.on('agent/pre-step', ({ agent, signal }, next) => {
+    const id = agent.id
+    if (signal && privateOf(id)) {
+      const track = stateOf(id)
+      if (!track.detachStop) {
+        const stop = () => {
+          if (signal.reason?.kind === 'user' && track.phase === 'tools') rt.endCodexStep?.(id)
+        }
+        signal.addEventListener('abort', stop, { once: true })
+        track.detachStop = () => signal.removeEventListener('abort', stop)
+      }
+    }
+    return next()
+  })
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined || !privateOf(id)) return
@@ -283,6 +300,8 @@ export function install(rt) {
       case 'step/end':
       case 'turn/start':
       case 'turn/end':
+        track.detachStop?.()
+        track.detachStop = undefined
         if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') rt.endCodexStep?.(id)
         track.phase = 'boundary'
         track.cutting = false
