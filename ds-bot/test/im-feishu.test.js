@@ -300,3 +300,108 @@ test('a socket that cannot be built at the handshake is retried (#1119)', async 
   assert.ok(ready !== undefined, 'the connection became ready after a new socket')
   assert.equal(fake.sockets.length, 1)
 })
+
+const chat = { key: 'oc_1', kind: 'direct' }
+const tokenPath = '/open-apis/auth/v3/tenant_access_token/internal'
+const connected = async (t, intercept, handlers = {}) => {
+  const fake = await fakeFeishu()
+  const statuses = []
+  const base = env(fake)
+  const fetch = (url, init) => intercept(new URL(url).pathname, init) ?? base.fetch(url, init)
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, {
+    onStatus: next => statuses.push(next), onMessage() {}, onAction() {}, ...handlers,
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  return { fake, statuses, handle }
+}
+
+test('concurrent Feishu sends share one refresh', async t => {
+  const { fake, handle } = await connected(t, () => undefined)
+  assert.ok(await until(() => fake.sockets[0]))
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now() + 7_300_000)
+  const sent = await Promise.all([1, 2, 3].map(i => handle.send(chat, { text: String(i) })))
+  assert.equal(fake.tokens.length, 2)
+  assert.ok(sent.every(reply => reply.messageId === 'om_x'))
+})
+
+for (const path of [tokenPath, '/callback/ws/endpoint']) {
+  test(`Feishu refuses redirects before forwarding credentials at ${path}`, async t => {
+    let redirect
+    const { statuses } = await connected(t, (name, init) => {
+      if (name !== path) return
+      redirect = init.redirect
+      return new Response(null, { status: 307 })
+    })
+    assert.ok(await until(() => statuses.length > 1))
+    assert.equal(redirect, 'manual')
+    assert.equal(statuses.at(-1).state, 'error')
+    assert.match(statuses.at(-1).error, /redirect/)
+  })
+}
+
+test('a malformed HTTP 200 discovery body retries instead of disabling the connection', async t => {
+  let first = true
+  const { statuses } = await connected(t, name => {
+    if (name !== '/callback/ws/endpoint' || !first) return
+    first = false
+    return new Response('{')
+  })
+  assert.ok(await until(() => statuses.length > 1))
+  assert.equal(statuses[1].state, 'retrying')
+  assert.ok(await until(() => statuses.some(s => s.state === 'ready')))
+})
+
+test('a stalled token body times out without making credentials permanent', async () => {
+  const fetch = async () => ({
+    ok: true, status: 200, json: async () => ({}),
+    text: () => new Promise(resolve => setTimeout(() => resolve('{}'), 120)),
+  })
+  await assert.rejects(feishu.check(FIELDS, { fetch, config: { fetchTimeoutMs: 15 } }), { name: 'TimeoutError' })
+})
+
+test('only an ambiguous message POST suppresses retry after a broken response', async t => {
+  let status = 200
+  const { fake, handle } = await connected(t, name => {
+    if (!name.startsWith('/open-apis/im/')) return
+    return new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('terminated')) } }),
+      { status, headers: { 'retry-after': '7' } })
+  })
+  assert.ok(await until(() => fake.sockets[0]))
+  await assert.rejects(handle.send(chat, { text: 'once' }), { unknown: true })
+  await assert.rejects(handle.edit(chat, 'om_x', { text: 'edit' }), e => !e.unknown)
+  status = 429
+  await assert.rejects(handle.send(chat, { text: 'later' }), e => !e.unknown && e.retryAfter === 7 && e.status === 429)
+  status = 403
+  await assert.rejects(handle.send(chat, { text: 'refused' }), { permanent: true, status: 403 })
+})
+
+test('stopping aborts a pending Feishu body read and prevents another send', async t => {
+  let signal
+  const { fake, handle } = await connected(t, (name, init) => {
+    if (!name.startsWith('/open-apis/im/')) return
+    signal = init.signal
+    return { ok: true, status: 200, json: async () => ({}), text: () => new Promise(() => {}) }
+  })
+  assert.ok(await until(() => fake.sockets[0]))
+  const sending = handle.send(chat, { text: 'once' })
+  assert.ok(await until(() => signal, 5))
+  handle.stop()
+  assert.equal(signal.aborted, true)
+  await assert.rejects(sending, { unknown: true })
+  await assert.rejects(handle.send(chat, { text: 'again' }), { stopped: true })
+})
+
+test('a timeout before Feishu sends headers is ambiguous only for delivery', async t => {
+  let fail = true
+  const { fake, handle } = await connected(t, name => {
+    if (!name.startsWith('/open-apis/im/')) return
+    if (fail) throw new DOMException('deadline', 'TimeoutError')
+    return Response.json({})
+  })
+  assert.ok(await until(() => fake.sockets[0]))
+  await assert.rejects(handle.send(chat, { text: 'once' }), { unknown: true })
+  await assert.rejects(handle.edit(chat, 'om_x', { text: 'edit' }), { name: 'TimeoutError' })
+  fail = false
+  await assert.rejects(handle.send(chat, { text: 'another' }), { unknown: true })
+})

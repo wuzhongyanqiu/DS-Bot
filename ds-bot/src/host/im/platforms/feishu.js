@@ -7,6 +7,7 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
+import { fetchTimeoutOf, fetchWithDeadline, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
 const TEXT_LIMIT = 4000
@@ -130,26 +131,35 @@ export default {
   },
 
   connect(fields, env, handlers) {
+    const stopping = new AbortController()
+    const { signal } = stopping
     const appId = String(fields.appId ?? '').trim()
     const appSecret = String(fields.appSecret ?? '').trim()
     let stopped = false
     let socket
     let generation = 0
     let reconnectTimer
-    let token
-    let tokenExpiresAt = 0
+    let cached
+    let refreshing
     let botOpenId = ''
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
 
-    const rest = async (path, { method = 'POST', body } = {}) => {
-      if (token === undefined || Date.now() > tokenExpiresAt - 30_000) {
-        const got = await tenantToken({ appId, appSecret }, env)
-        token = got.token
-        tokenExpiresAt = got.expiresAt
+    // Opening the socket and sending to different chats can race the same expiry.
+    const freshToken = async () => {
+      if (stopped) throw Object.assign(new Error('Feishu connection stopped'), { stopped: true })
+      if (!cached || Date.now() >= cached.expiresAt - 30_000) {
+        refreshing ??= tenantToken(fields, env, signal)
+          .then(got => { cached = got })
+          .finally(() => { refreshing = undefined })
+        await refreshing
       }
-      return api(env, apiBase(env, fields), token, path, { method, body })
+      signal.throwIfAborted()
+      return cached.token
     }
+
+    const rest = async (path, { method = 'POST', body, delivery } = {}) =>
+      api(env, apiBase(env, fields), await freshToken(), path, { method, body, signal, delivery })
 
     const sendFrame = (buffer) => { if (socket?.readyState === 1) socket.send(buffer) }
     const pong = (frame) => sendFrame(encodeFrame({ ...frame, headers: frame.headers.map(h => h.key === 'type' ? { key: 'type', value: 'pong' } : h), payload: Buffer.from('pong') }))
@@ -171,7 +181,7 @@ export default {
         const text = String(content.text ?? '').replace(/@_user_\d+/g, '').trim()
         const images = []
         if (message.message_type === 'image' && content.image_key !== undefined) {
-          const bytes = await resource(env, apiBase(env, fields), token, message.message_id, content.image_key, 'image').catch(() => undefined)
+          const bytes = await freshToken().then(token => resource(env, apiBase(env, fields), token, message.message_id, content.image_key, 'image')).catch(() => undefined)
           if (bytes !== undefined) images.push({ mediaType: 'image/png', data: Buffer.from(bytes).toString('base64') })
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
@@ -200,25 +210,10 @@ export default {
       const gen = generation
       let url
       try {
-        if (token === undefined || Date.now() > tokenExpiresAt - 30_000) {
-          const got = await tenantToken({ appId, appSecret }, env)
-          token = got.token
-          tokenExpiresAt = got.expiresAt
-        }
-        const answer = await env.fetch(`${apiBase(env, fields)}/callback/ws/endpoint`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-          body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
-        })
-        const body = await answer.json().catch(() => ({}))
+        const body = await rest('/callback/ws/endpoint', { body: { AppID: appId, AppSecret: appSecret } })
+        if (stopped || generation !== gen) return
         url = body.data?.URL
-        if (url === undefined || (body.code !== undefined && body.code !== 0)) {
-          const reason = body.msg ?? `Feishu answered ${answer.status}`
-          const error = new Error(body.code === undefined ? reason : `${reason} (code ${body.code})`)
-          // A 200 that carries no WebSocket URL is the platform refusing the app.
-          error.permanent = answer.ok || (answer.status >= 400 && answer.status < 500 && answer.status !== 429)
-          throw error
-        }
+        if (!url) throw Object.assign(new Error(body.msg ?? 'Feishu returned no gateway URL'), { permanent: true })
         openFailures = 0
       } catch (error) {
         if (stopped || generation !== gen) return
@@ -281,16 +276,13 @@ export default {
 
     handlers.onStatus({ state: 'connecting' })
     // The tenant token is fetched until it arrives: a connection started before the
-    // network is up must connect once it is (#1119). The bot identity is fetched
-    // again per handshake below; here it only fills the mention check.
+    // network is up must connect once it is (#1119).
     void (async () => {
       let attempt = 0
       while (!stopped) {
         try {
-          const got = await tenantToken({ appId, appSecret }, env)
-          token = got.token
-          tokenExpiresAt = got.expiresAt
-          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET' }).catch(() => ({}))
+          const token = await freshToken()
+          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { signal }).catch(() => ({}))
           botOpenId = String(me?.bot?.open_id ?? me?.open_id ?? '')
           break
         } catch (error) {
@@ -331,6 +323,7 @@ export default {
         for (const [index, chunk] of chunks.entries()) {
           const interactive = buttons !== undefined && index === chunks.length - 1
           const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+            delivery: true,
             body: {
               receive_id: chat.key,
               msg_type: interactive ? 'interactive' : 'text',
@@ -349,6 +342,7 @@ export default {
       },
       stop: () => {
         stopped = true
+        stopping.abort()
         generation += 1
         clearTimeout(reconnectTimer)
         try { socket?.close(1000, 'stop') } catch { /* not open */ }
@@ -360,32 +354,71 @@ export default {
 const safeJson = (text) => { try { return JSON.parse(text ?? '{}') } catch { return {} } }
 const toMarkdown = text => String(text ?? '')
 
-async function tenantToken(fields, env) {
-  const response = await env.fetch(`${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`, {
-    method: 'POST',
+function refusal(response, body) {
+  const reason = body?.msg ?? `Feishu answered ${response.status}`
+  const error = new Error(body?.code === undefined ? reason : `${reason} (code ${body.code})`)
+  error.status = response.status
+  error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+  const hint = response.headers?.get?.('retry-after')?.trim()
+  if (!error.permanent && hint) {
+    const seconds = Number.isFinite(Number(hint)) ? Number(hint) : (Date.parse(hint) - Date.now()) / 1000
+    if (seconds > 0 && seconds * 1000 <= 2_147_483_647) error.retryAfter = seconds
+  }
+  return error
+}
+
+// Once a message POST may have succeeded, replay could put it in the chat twice.
+// A refusal remains a refusal even if its error body never finishes.
+async function request(env, url, init, delivery = false) {
+  try {
+    return await fetchWithDeadline(env.fetch, url, { ...init, redirect: 'manual' }, async (response, signal) => {
+      if (response.status >= 300 && response.status < 400) {
+        throw Object.assign(new Error('Feishu returned an unexpected redirect'), { status: response.status, permanent: true })
+      }
+      let value
+      try {
+        const parsed = await readJson(response, { allowInvalid: true, signal })
+        value = parsed.value
+        if (!parsed.ok || !value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Feishu response')
+      } catch (cause) {
+        if (!response.ok) throw Object.assign(refusal(response), { cause })
+        if (delivery) throw Object.assign(new Error('Feishu send outcome unknown', { cause }), { unknown: true })
+        throw cause
+      }
+      if (!response.ok) throw refusal(response, value)
+      return value
+    }, fetchTimeoutOf(env))
+  } catch (error) {
+    if (delivery && !init.signal?.aborted && ['TimeoutError', 'AbortError'].includes(error?.name)) {
+      throw Object.assign(new Error('Feishu send timed out', { cause: error }), { unknown: true })
+    }
+    throw error
+  }
+}
+
+async function tenantToken(fields, env, signal) {
+  const body = await request(env, `${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`, {
+    method: 'POST', signal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ app_id: String(fields.appId ?? '').trim(), app_secret: String(fields.appSecret ?? '').trim() }),
   })
-  const body = await response.json().catch(() => ({}))
-  if (body.tenant_access_token === undefined) {
-    const error = new Error(body.msg ?? 'Feishu refused these credentials')
-    // A 5xx or a 429 is the service, not the credentials: retry those.
-    error.permanent = !(response.status >= 500 || response.status === 429)
-    throw error
-  }
-  return { token: body.tenant_access_token, expiresAt: Date.now() + Math.max(60, Number(body.expire ?? 7200) - 300) * 1000 }
+  if (!body.tenant_access_token) throw Object.assign(new Error(body.msg ?? 'Feishu refused these credentials'), { permanent: true })
+  const expire = Number(body.expire ?? 7200)
+  return { token: body.tenant_access_token, expiresAt: Date.now() + Math.max(60, (Number.isFinite(expire) ? expire : 7200) - 300) * 1000 }
 }
 
-async function api(env, base, token, path, { method = 'GET', body } = {}) {
-  const response = await env.fetch(`${base}${path}`, {
-    method,
+async function api(env, base, token, path, { method = 'GET', body, signal, delivery } = {}) {
+  const json = await request(env, `${base}${path}`, {
+    method, signal,
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  const json = await response.json().catch(() => ({}))
-  if (!response.ok || (json.code !== undefined && json.code !== 0)) {
-    const error = new Error(String(json.msg ?? `Feishu answered ${response.status}`))
-    error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+  }, delivery)
+  if (delivery && json.code === undefined && !json.data?.message_id) {
+    throw Object.assign(new Error('Feishu did not confirm delivery'), { unknown: true })
+  }
+  if (json.code !== undefined && json.code !== 0) {
+    const error = new Error(`${json.msg ?? 'Feishu refused the request'} (code ${json.code})`)
+    error.permanent = path === '/callback/ws/endpoint'
     throw error
   }
   return json
