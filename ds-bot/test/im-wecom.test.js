@@ -621,7 +621,7 @@ test('a send on a disconnected socket rejects at once and is retryable', async (
 
 // An active aibot_send_msg waiting on its acknowledgement must not stall the full
 // 15s when the socket it went out on closes: the answer can never arrive, so the
-// send rejects the moment the close lands and the core can retry it at once.
+// send rejects the moment the close lands. The core must not replay this frame.
 test('an in-flight aibot_send_msg rejects when the socket closes instead of stalling', async (t) => {
   const packets = []
   const wss = await fakeWsServer({
@@ -650,7 +650,7 @@ test('an in-flight aibot_send_msg rejects when the socket closes instead of stal
   ws.close()
   await assert.rejects(sent, /socket closed/)
   const error = await sent.catch(reason => reason)
-  assert.notEqual(error.permanent, true, 'the retry must be allowed')
+  assert.equal(error.written, true, 'the lost receipt must be distinguishable from an unsent frame')
   assert.ok(Date.now() - began < 5_000, 'the send rejected at the close, not after the 15s answer wait')
 })
 

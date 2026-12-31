@@ -5,11 +5,14 @@ import { beginDiff, collectFiles, finishDiff, readDelivery, reviewLinks, reviewR
 
 const LIFE = 24 * 60 * 60 * 1000
 const MAX = 32
+const MAX_PENDING = 128
+const QUIET_MS = 30_000
 const command = /^(?:\/(help|review|files|status|diff|file)(?:\s+(\d{1,3}))?|(帮助|验收|文件|进度|改动)\s*(\d{1,3})?)$/i
 const aliases = { 帮助: 'help', 验收: 'review', 文件: 'files', 进度: 'status', 改动: 'diff' }
 // Match the whole text only. A qualification, another instruction or media
 // belongs to the ordinary user-input path.
-const statusQuestion = /^(?:怎么样了|现在怎么样了|还在吗|回我一下|卡住了吗|进度怎么样了?|进展如何|到哪一步了|做到哪了|有进展吗|还在跑吗)[？?！!。…]*$/u
+const statusQuestion = /^(?:现在)?(?:怎么样了|还?在吗|回我一下|卡住了吗|进度|进度怎么样了?|进度如何|进展如何|到哪一步了|做到哪了|有进展吗|还在跑吗|好了吗|(?:处理|做)完了吗|完成了吗)\s*[？?！!。…]*$/u
+const inFlight = task => !task.mirror && (task.status === 'queued' || task.status === 'running')
 const unavailable = () => new Error('Review unavailable')
 
 // Volatile by design. A device receives the same public answer as a paired direct
@@ -30,7 +33,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     return bot && !bot.private && !bot.isolation && !target.roomId
   }
   const valid = task => {
-    if (!task || tasks.get(task.id) !== task || Date.now() - task.at > LIFE || rt.readOnly() !== undefined) return false
+    if (!task || tasks.get(task.id) !== task || (!inFlight(task) && Date.now() - (task.endedAt ?? task.at) > LIFE) || rt.readOnly() !== undefined) return false
     const conn = connection(task.connId)
     const chat = conn?.chats?.[task.chat.key]
     if (!chat || chat.kind !== 'direct' || conn.enabled === false || conn.platform !== 'wecom' || !paired(conn, task.sender)) return false
@@ -40,6 +43,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
       (rt.workDirOf(target) ?? rt.teamFolder()) === task.folder
   }
   const expire = task => {
+    clearTimeout(task.quiet)
     tasks.delete(task.id)
     if (cached?.task === task) forgetFile()
     if (owners.get(task.session) === task) owners.set(task.session, null)
@@ -47,7 +51,16 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     if (active.get(task.session) === task) active.set(task.session, null)
   }
   const sweep = () => {
-    for (const task of tasks.values()) if (!valid(task)) expire(task)
+    for (const task of tasks.values()) {
+      if (!valid(task)) { expire(task); continue }
+      // An unclaimed or withdrawn request must not occupy capacity forever.
+      // An old but still present inbox entry keeps its sender and reply route.
+      if (!task.mirror && task.status === 'queued' && Date.now() - task.at > LIFE) {
+        const inbox = rt.ctx.get?.('agents')?.get(task.session)?.inbox
+        if (!inbox || [...inbox.nextStep, ...inbox.nextTurn].some(m => m.source?.rpcId === 'im:wecom:review:' + task.id)) continue
+        expire(task)
+      }
+    }
   }
   const remove = id => {
     for (const task of tasks.values()) if (task.connId === id) expire(task)
@@ -62,15 +75,26 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     file.action ??= 'f:' + randomUUID()
     return { data: file.action, label: file.name }
   })
-  const label = task => ({
+  const issue = task => ({
+    admission: say('提交未确认，请先检查桌面对话再决定是否重发。', 'Submission unconfirmed. Check the desktop chat before resending.'),
+    error: say('本轮执行出错，未能正常完成。请先核对已有结果，再告诉我从哪里继续。', 'This turn failed. Check partial results before asking me to continue.'),
+    empty: say('本轮已结束，但没有可发送的答复。请先核对桌面对话。', 'The turn ended without a visible reply. Check the desktop chat.'),
+  })[task.issue]
+  const deliveryNote = task => ({
+    failed: say('有答复发送失败。请发「验收」或查看桌面对话。', 'A reply could not be sent. Use /review or check the desktop chat.'),
+    unknown: say('有答复未收到回执，未自动重发。请先核对聊天记录，或发「验收」。', 'A delivery is unconfirmed. No automatic resend. Check the chat or use /review.'),
+  })[task.delivery]
+  const label = task => [issue(task) ?? ({
     queued: say('排队中', 'Queued'), running: say('处理中', 'In progress'),
     ended: say('本轮已结束', 'Turn ended'), stopped: say('已中断', 'Interrupted'),
-  })[task.status]
+  })[task.status], deliveryNote(task)].filter(Boolean).join(' ')
   const mine = (t, conn, msg) => msg.chat.kind === 'direct' && t.connId === conn.id &&
     t.chat.key === msg.chat.key && t.sender === msg.sender.id && valid(t)
   const latest = (conn, msg, includeMirrors) => [...tasks.values()].reverse().find(t => (includeMirrors || !t.mirror) && mine(t, conn, msg))
   const canContinue = task => !task.superseded && ![...tasks.values()].some(other => !other.mirror && other !== task && other.session === task.session && other.order > task.order)
   const directAllowed = task => task.chat.key === task.sender && soleDirect(connection(task.connId), task.chat.key, task.target.botId)
+  const sameOwner = (a, b) => a.connId === b.connId && a.chat.key === b.chat.key && a.sender === b.sender
+    && a.target.botId === b.target.botId && a.session === b.session
   const load = async (task, index) => {
     if (!valid(task)) throw unavailable()
     const file = await readDelivery(rt, task, index).catch(() => { throw unavailable() })
@@ -107,11 +131,11 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   let order = 0
   function create(conn, msg, target, mirror = false) {
     sweep()
-    if (tasks.size >= MAX) {
-      const prior = [...tasks.values()].find(task => task.mirror)
-      if (mirror && !prior) return
-      expire(prior ?? tasks.values().next().value)
-    }
+    // History pressure must never disown an admitted turn. Only completed
+    // records which have finished preparing and sending can be evicted.
+    const history = [...tasks.values()].filter(t => !inFlight(t) && !t.sending)
+    while (history.length >= MAX) expire(history.shift())
+    if (tasks.size >= MAX_PENDING + MAX || (!mirror && [...tasks.values()].filter(inFlight).length >= MAX_PENDING)) return
     const id = randomUUID()
     const task = {
       id, mirror, order: ++order, at: Date.now(), chat: { key: msg.chat.key, kind: 'direct' }, sender: msg.sender.id,
@@ -134,6 +158,11 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const queueOnly = !!control && (control[1]?.toLowerCase() === 'queue' || control[2] === '排队')
     if (control) content = [{ ...first, text: control[3] }, ...content.slice(1)]
     const task = create(conn, msg, target)
+    if (!task) {
+      enqueue(conn, msg.chat.key, { chat: msg.chat, valid: () => connection(conn.id) === conn && paired(conn, msg.sender.id),
+        text: say('当前排队任务太多，这条消息未提交。请稍后重试。', 'Queue full. This message was not submitted. Please try later.') })
+      throw unavailable()
+    }
     task.confirmSteer = !!control && !queueOnly
     try {
       task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
@@ -145,12 +174,20 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
           other.baseline = task.baseline = undefined
         }
       }
-      await rt.sendUser({ sessionId: target.botId, content, requestId: 'im:wecom:review:' + task.id, queueOnly })
+      const accepted = await rt.sendUser({ sessionId: target.botId, content, requestId: 'im:wecom:review:' + task.id, queueOnly })
+      if (accepted === false) throw unavailable()
       if (queueOnly && task.status === 'queued') queue(task, { text: say('已按你的选择排队，将在后续回合处理。', 'Queued for a later turn as requested.') })
       return true
-    } catch (error) {
-      expire(task)
-      throw error
+    } catch {
+      // A late admission may still arrive with this rpcId. Never issue a
+      // second prompt, or erase an already running review on RPC timeout.
+      if (valid(task) && task.status === 'queued') {
+        task.status = 'stopped'
+        task.issue = 'admission'
+        queue(task, { text: issue(task), valid: () => valid(task) && task.issue === 'admission' })
+        rt.noteFailure?.({ source: 'im', sessionId: task.session, code: 'wecom/submission', text: 'WeCom submission unconfirmed.' })
+      }
+      throw unavailable()
     }
   }
 
@@ -162,8 +199,13 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const prefix = 'im:wecom:review:'
     if (typeof rpcId !== 'string' || !rpcId.startsWith(prefix)) return
     const task = tasks.get(rpcId.slice(prefix.length))
-    if (task?.session !== id || !valid(task) || (confirmed && !task.confirmSteer)) return
+    if (task?.session !== id || !valid(task) || task.receipt || (confirmed === true && !task.confirmSteer)) return
+    task.receipt = true
     task.confirmSteer = false
+    if (confirmed === 'queued') {
+      queue(task, { text: say('当前回合未接收插话，已改为排队，原任务继续。', 'This turn could not accept the follow-up. It is queued behind the current work.') })
+      return
+    }
     queue(task, { text: confirmed
       ? say('当前 Codex 回合已接收插话，模型可能仍在处理上一步。', 'Codex accepted the input. The model may still be finishing its previous step.')
       : say('插话是否送达尚未确认。为避免重复执行，未自动重发，请先核对结果。', 'Delivery is uncertain. Check the result before resending. No automatic retry.') })
@@ -172,13 +214,45 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   // Only a contiguous prefix can move ahead of assistant/message. Local files
   // need the persisted sequence for file access, so keep them and all
   // subsequent blocks on the ordinary ordered path.
-  function publishAsync(id, index, body) {
+  function publishAsync(id, index, body, held) {
     const task = active.get(id)
+    if (body.length > 96000 || reviewLinks(body).length || chatLinks(body).length) return
+    if (held) {
+      const turn = rt.live.get(id)?.turn
+      if (!visible(task, turn) || task.turn !== turn || task.route.revoked) return
+      // Do not infer ownership from the Bot alone. Every still pending
+      // steered input must name a validated request from this same chat.
+      const messages = rt.privateSteers?.(id) ?? []
+      if (!messages.length || messages.length !== held.size || messages.length > MAX_PENDING) return
+      let target
+      for (const message of messages) {
+        const rpcId = message.source?.rpcId
+        if (!held.has(message.id) || typeof rpcId !== 'string' || !rpcId.startsWith('im:wecom:review:')) return
+        target = tasks.get(rpcId.slice('im:wecom:review:'.length))
+        if (!valid(target) || !sameOwner(task, target)) return
+      }
+      clearTimeout(task.quiet)
+      const receipt = { turn, route: task.route }
+      publish(target, body, undefined, receipt)
+      return receipt
+    }
     const step = steps.get(id)
     if (!step || step.posted.length !== index || !visible(task, step.turn)) return
-    if (body.length > 96000 || reviewLinks(body).length || chatLinks(body).length) return
     publish(task, body)
     step.posted.push(body)
+  }
+
+  function bindAsync(id, index, body, receipt) {
+    const step = steps.get(id)
+    if (step?.turn !== receipt.turn) return
+    // The queue slot was reserved even if its receipt was lost. A changed
+    // owner must not receive the old block through ordinary reflection.
+    step.posted[index] = body
+    const owner = active.get(id)
+    if (owner?.route === receipt.route) {
+      owner.lastAnswerAt ??= Date.now()
+      clearTimeout(owner.quiet)
+    }
   }
 
   function event(session, event) {
@@ -196,26 +270,45 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     if (event.type === 'turn/start' && !active.has(id)) owners.delete(id)
     if (event.type === 'user/message' && source?.kind === 'user') {
       const prev = active.get(id)
-      if (prev) prev.status = 'ended'
+      if (prev) {
+        clearTimeout(prev.quiet)
+        prev.status = 'ended'
+        prev.endedAt = Date.now()
+      }
       active.delete(id)
       const request = String(source.rpcId ?? '')
       const prefix = 'im:wecom:review:'
       const task = request.startsWith(prefix) ? tasks.get(request.slice(prefix.length)) : undefined
       if (request.startsWith(prefix)) {
         if (task?.session !== id || !valid(task)) {
+          if (prev) prev.route.revoked = true
           active.set(id, null)
           owners.set(id, null)
           return
         }
         // A new instruction can be claimed while earlier status replies
         // still await delivery. Keep their scope only for an unbroken owner.
-        if (prev?.checks && valid(prev) && prev.connId === task.connId
-          && prev.chat.key === task.chat.key && prev.sender === task.sender
-          && prev.target.botId === task.target.botId) task.checks = prev.checks
+        if (prev && valid(prev) && sameOwner(prev, task)) {
+          task.checks = prev.checks
+          task.route = prev.route
+        } else {
+          if (prev) prev.route.revoked = true
+          task.route = {}
+        }
         owners.set(id, task)
         active.set(id, task)
         task.status = 'running'
+        task.issue = undefined
+        task.turn = rt.live.get(id)?.turn ?? event.data?.turn
+        // One factual acknowledgement, only while the same private request
+        // is still live and has neither answered nor received a status check.
+        task.quiet = setTimeout(() => {
+          if (active.get(id) !== task || task.lastAnswerAt || task.checked || !visible(task, task.turn)) return
+          progress(task, undefined, undefined, true)
+        }, QUIET_MS)
+        task.quiet.unref?.()
       } else {
+        if (prev) prev.route.revoked = true
         owners.delete(id)
         for (const entry of tasks.values()) if (entry.session === id) entry.superseded = true
       }
@@ -226,6 +319,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
       if (event.type === 'turn/end') active.delete(id)
       return
     }
+    if (event.type === 'turn/start') task.turn = event.data?.turn
     if (event.type === 'tool/call') {
       const name = String(event.data?.name ?? '')
       if (/^[\w.-]{1,64}$/.test(name)) task.steps = [...task.steps.slice(-11), name]
@@ -244,16 +338,27 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
       }
     }
     if (event.type === 'turn/end') {
+      clearTimeout(task.quiet)
       active.delete(id)
-      task.status = ['aborted', 'error', 'failed'].includes(event.data?.reason?.kind) ? 'stopped' : 'ended'
+      const kind = event.data?.reason?.kind
+      task.endedAt = Date.now()
+      task.status = ['aborted', 'error', 'failed'].includes(kind) ? 'stopped' : 'ended'
+      const turn = event.data?.turn ?? task.turn
+      if (valid(task) && !(rt.state.exchangeTurns?.[id] ?? []).includes(turn) && (task.turn === undefined || task.turn === turn)) {
+        if (kind === 'error' || kind === 'failed') task.issue = 'error'
+        else if (kind === 'completed' && !task.lastAnswerAt && !rt.state.questions?.[id] && !rt.state.views?.[id] && !rt.waitsForApproval?.(id)) task.issue = 'empty'
+        if (task.issue) queue(task, { text: issue(task) })
+      }
       task.pending = task.pending.then(async () => {
         if (valid(task)) task.diff = await finishDiff(rt, task)
       }).catch(() => {})
     }
   }
 
-  function publish(task, body, seq) {
+  function publish(task, body, seq, receipt) {
+    clearTimeout(task.quiet)
     task.lastAnswerAt = Date.now()
+    task.sending = (task.sending ?? 0) + 1
     const prepared = task.pending.then(async () => {
       if (task.mirror) task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
       if (!valid(task)) return
@@ -265,7 +370,23 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     task.pending = prepared.then(() => {})
     // Reserve the FIFO slot before any file I/O. A later text reply or a
     // faster second lookup must not overtake the card it refers to.
-    queue(task, { prepared })
+    queue(task, {
+      prepared,
+      discard: () => { task.sending-- },
+      valid: () => valid(task) && (!receipt || (!receipt.route.revoked && directAllowed(task)
+        && !(rt.state.exchangeTurns?.[task.session] ?? []).includes(receipt.turn))),
+      after: () => { task.sending-- },
+      failed: unknown => {
+        task.sending--
+        if (!valid(task)) return
+        const first = !task.delivery
+        if (first || unknown) task.delivery = unknown ? 'unknown' : 'failed'
+        rt.noteFailure?.({ source: 'im', sessionId: task.session, code: 'wecom/' + task.delivery,
+          text: unknown ? 'WeCom reply receipt missing. No automatic resend.' : 'WeCom reply delivery failed.' })
+        // One short notice; a failed notice cannot enqueue another notice.
+        if (first) queue(task, { text: deliveryNote(task) })
+      },
+    })
   }
 
   function answer(session, body, seq) {
@@ -288,16 +409,20 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
 
   // Project only operational facts. The work view can also contain model
   // text, tool arguments, file names and approval details.
-  function progress(task, question, messageId) {
+  function progress(task, question, messageId, automatic = false) {
     const id = task.session
     const live = rt.live.get(id)
     const turn = live?.turn
     const checks = task.checks ??= []
     const current = () => {
       const owner = active.get(id)
-      return owner?.checks === checks && visible(owner, turn)
+      return owner?.checks === checks && visible(owner, turn) && (!automatic || (owner === task && !task.lastAnswerAt && !task.checked))
     }
     if (!current()) return false
+    if (!automatic) {
+      task.checked = true
+      clearTimeout(task.quiet)
+    }
     if (messageId) {
       if (checks.includes(messageId)) return true
       checks.push(messageId)
@@ -310,7 +435,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const since = call?.since ?? codex?.toolSince
     const step = steps.get(id)?.step
     const parts = []
-    if (question?.startsWith('还在吗')) parts.push('在')
+    if (question?.startsWith('还在吗') || question?.startsWith('在吗')) parts.push('在')
     if (question?.startsWith('回我一下')) parts.push('收到')
     if (rt.waitsForApproval?.(id)) parts.push('正在等待你的审批')
     else if (rt.state.questions?.[id]) parts.push('正在等待你回答问题')
@@ -323,7 +448,9 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const lastTool = Math.max(task.lastToolAt ?? 0, codex?.lastToolAt ?? 0)
     if (task.lastAnswerAt > lastTool) parts.push('距上次生成答复' + elapsed(task.lastAnswerAt))
     else if (lastTool) parts.push('距上次工具返回' + elapsed(lastTool))
-    const text = parts.join('。') + '。'
+    const text = automatic && !language().startsWith('zh')
+      ? rt.waitsForApproval?.(id) ? 'Waiting for your approval.' : rt.state.questions?.[id] ? 'Waiting for your answer.' : 'Still working. Send /status to check progress.'
+      : parts.join('。') + '。'
     queue(task, {
       text, valid: current,
       after: () => { if (question && current()) codex?.remember?.(question) },
@@ -335,7 +462,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     if (conn.platform !== 'wecom') return false
     const match = command.exec(body)
     const check = !match && body.length <= 64 && statusQuestion.test(body)
-    if (msg.chat.kind === 'direct' && (check || body === '进度' || (body === '/status' && language().startsWith('zh')))) {
+    if (msg.chat.kind === 'direct' && (check || body === '进度' || body.toLowerCase() === '/status')) {
       // A newer instruction can still be in the inbox during a long tool.
       // Report the running task, without replacing its owner or file choices.
       const latestTask = latest(conn, msg, false)
@@ -373,7 +500,8 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
 
   // The separate review browser keeps its original workspace-only scope.
   const browserFiles = task => task.files.filter(file => !file.direct)
-  const summary = t => ({ id: t.id, at: t.at, status: t.status, title: t.title, bot: rt.botOf(t.target.botId).name, count: browserFiles(t).length })
+  const summary = t => ({ id: t.id, at: t.at, status: t.status, title: t.title, bot: rt.botOf(t.target.botId).name, count: browserFiles(t).length,
+    ...(t.issue ? { issue: t.issue } : {}), ...(t.delivery ? { delivery: t.delivery } : {}) })
   async function request(params = {}) {
     sweep()
     if (params.op === 'list') return [...tasks.values()].filter(t => !t.mirror).reverse().map(summary)
@@ -414,5 +542,5 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     const task = owners.get(id)
     return valid(task) && task.connId === conn.id && task.chat.key === key
   }
-  return { event, answer, mirror, pick, accepts, start, handle, request, remove, sweep, publishAsync, steerResult }
+  return { event, answer, mirror, pick, accepts, start, handle, request, remove, sweep, publishAsync, bindAsync, steerResult }
 }

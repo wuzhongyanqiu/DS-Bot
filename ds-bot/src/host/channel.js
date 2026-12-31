@@ -900,12 +900,13 @@ export function install(rt) {
     // Phone and IM bypass the composer. Only steer the addressed Bot's
     // running private chat. A group round collects its own pending messages.
     const steer = !queueOnly && rt.chatOwners.has(sessionId) && rt.live.get(sessionId)?.turn !== undefined
-    await ctx.sessionController.prompt({
+    const admitted = await ctx.sessionController.prompt({
       requestId,
       sessionId,
       mode: steer ? 'steer' : 'queue',
       content: blocks,
     }, AbortSignal.timeout(30_000))
+    if (admitted?.ok === false) throw new Error('The session did not accept this message.')
   }
 
   // The user's answer to an ask_user card, from the web or an IM chat. A Bot id or an

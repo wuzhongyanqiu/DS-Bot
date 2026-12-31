@@ -9,6 +9,10 @@ let selected = fragment.get('task')
 history.replaceState(null, '', location.pathname)
 const server = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + LINK_PATH
 const state = { running: '处理中', ended: '已结束', stopped: '已中断', queued: '排队中' }
+const status = task => [
+  ({ admission: '提交未确认', error: '执行失败', empty: '已结束，未生成答复' })[task.issue] ?? state[task.status],
+  ({ failed: '企微发送失败', unknown: '企微送达未确认' })[task.delivery],
+].filter(Boolean).join(' · ')
 const when = time => new Date(time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 const title = task => task.title || '附件任务'
 const text = (id, value) => { $(id).textContent = value }
@@ -103,7 +107,7 @@ async function preview(id, file, index) {
 function render(task) {
   $('detail').hidden = false
   $('home').hidden = true
-  text('status', state[task.status])
+  text('status', status(task))
   text('meta', task.bot + ' · ' + when(task.at))
   text('title', title(task))
   text('steps', task.steps.slice(-4).join(' → '))
@@ -136,7 +140,7 @@ async function refresh() {
     if (id) render(result)
     else {
       $('list').replaceChildren(...result.map(task =>
-        entry(title(task), task.bot + ' · ' + when(task.at), state[task.status], () => open(task.id))))
+        entry(title(task), task.bot + ' · ' + when(task.at), status(task), () => open(task.id))))
       if (!result.length) text('list', '先在企微单聊里给 Bot 发一条任务。')
     }
   } catch {

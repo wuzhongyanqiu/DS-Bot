@@ -1212,3 +1212,159 @@ test('WeCom keeps code and blocked paths out of private file choices and does no
   await s.flush()
   assert.equal(s.fake.sent.filter(e => e.buttons).length, 1)
 })
+
+test('standalone WeCom controls tolerate punctuation without swallowing mixed instructions', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  const checks = ['进度？', '现在进度如何？', '好了吗', '处理完了吗', '在吗', '现在进度如何 ?', '还在吗！', '/status']
+  for (const text of checks) await s.ask(text)
+  await s.wait(() => s.fake.sent.length === checks.length)
+  assert.ok(s.fake.sent.every(m => /本轮|步骤/.test(m.text)))
+  let stops = 0
+  s.rt.stopChat = () => { stops++; return true }
+  for (const text of ['停一下', '先停一下！', '停', '停止当前回合']) await s.ask(text)
+  for (const text of ['取消', '暂停', '不用做了', '先别继续']) await s.ask(text)
+  await s.flush()
+  assert.equal(stops, 4)
+  assert.ok(s.fake.sent.slice(-4).every(m => m.text.includes('/stop')))
+  const normal = ['别停，继续做', '好了吗？顺便再做一份', '现在进度如何？\n请补上参数', '取消第一个计划']
+  for (const text of normal) await s.ask(text)
+  assert.deepEqual(s.prompts.slice(1).map(p => p.content[0].text), normal)
+  s.emitEvent('a', 'turn/end', { turn: 8, reason: { kind: 'aborted' } })
+  await s.ask('在吗')
+  assert.equal(s.prompts.at(-1).content[0].text, '在吗')
+})
+
+test('a refused WeCom steer reports the fallback once without resubmitting', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  await s.ask('/steer change it')
+  const { requestId } = s.prompts.at(-1)
+  for (const result of ['queued', 'queued', true]) s.rt.codexSteerResult('a', requestId, result)
+  await s.flush()
+  assert.equal(s.fake.sent.length, 1)
+  assert.match(s.fake.sent[0].text, /queued|排队/)
+  assert.equal(s.prompts.length, 2)
+})
+
+test('WeCom reports rejection, failed execution and empty completion without internal details', async t => {
+  const s = await liveReview(t)
+  const send = s.rt.sendUser
+  s.rt.sendUser = async () => { throw new Error('internal diagnostic should not cross') }
+  await s.ask('request')
+  await s.wait(() => s.fake.sent.length === 1)
+  const [failed] = await s.rt.reviewRequest({ op: 'list' })
+  assert.equal(failed.issue, 'admission')
+  assert.equal(s.prompts.length, 0)
+  s.rt.sendUser = send
+  for (const [index, kind] of ['error', 'completed', 'aborted'].entries()) {
+    const turn = 9 + index
+    s.emitEvent('a', 'turn/start', { turn })
+    await s.open(index + 1)
+    s.emitEvent('a', 'turn/end', { turn, reason: { kind, error: { message: 'internal diagnostic' } } })
+  }
+  await s.flush()
+  assert.equal(s.fake.sent.length, 3)
+  assert.deepEqual((await s.rt.reviewRequest({ op: 'list' })).map(task => task.issue), [undefined, 'empty', 'error', 'admission'])
+  assert.doesNotMatch(s.fake.sent.map(m => m.text).join(''), /internal diagnostic/)
+})
+
+for (const [reason, issue] of [[{ permanent: true }, 'failed'], [{ unknown: true }, 'unknown'], [{ written: true }, 'unknown']]) {
+  test('WeCom retains a review and never replays a body after ' + Object.keys(reason)[0], async t => {
+    const s = await liveReview(t)
+    const diagnostics = []
+    s.rt.noteFailure = item => diagnostics.push(item)
+    await s.open(1)
+    s.fake.fails.push(Object.assign(new Error('internal failure'), reason))
+    s.early(0, 'answer')
+    s.commit(1, ['answer'])
+    s.emitEvent('a', 'turn/end', { turn: 8, reason: { kind: 'completed' } })
+    await s.wait(() => s.fake.sent.length === 2)
+    assert.equal(s.fake.sent.filter(m => m.text === 'answer').length, 1)
+    const [task] = await s.rt.reviewRequest({ op: 'list' })
+    assert.equal(task.delivery, issue)
+    assert.equal((await s.rt.reviewRequest({ op: 'get', id: task.id })).text, 'answer')
+    assert.ok(diagnostics.some(d => d.code === 'wecom/' + issue))
+    assert.doesNotMatch(JSON.stringify(diagnostics), /internal failure|answer/)
+    await s.ask('/status')
+    await s.flush()
+    assert.match(s.fake.sent.at(-1).text, /\/review|验收/)
+  })
+}
+
+test('quiet turns get one factual notice, never after a reply, check, revocation or hidden turn', async t => {
+  const s = await liveReview(t)
+  const callbacks = []
+  const timer = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== 30_000) return timer(fn, ms, ...args)
+    callbacks.push(fn)
+    return { unref() {} }
+  })
+  await s.open(1)
+  const first = callbacks.at(-1)
+  await s.open(2)
+  first()
+  callbacks.at(-1)()
+  await s.flush()
+  assert.equal(s.fake.sent.length, 1)
+  assert.match(s.fake.sent[0].text, /Still working|本轮/)
+  await s.open(3)
+  s.commit(3, ['done'])
+  callbacks.at(-1)()
+  await s.open(4)
+  await s.ask('在吗')
+  callbacks.at(-1)()
+  await s.flush()
+  assert.equal(s.fake.sent.length, 3)
+  await s.open(5)
+  s.rt.state.exchangeTurns.a = [8]
+  callbacks.at(-1)()
+  s.rt.state.exchangeTurns.a = []
+  await s.open(6)
+  s.conn.paired = []
+  callbacks.at(-1)()
+  await s.flush()
+  assert.equal(s.fake.sent.length, 3)
+})
+
+test('a held tool reply requires one uninterrupted owner and never crosses the file barrier', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  const messages = []
+  s.rt.privateSteers = () => messages
+  const publish = body => s.rt.publishCodexReply('a', 0, body, new Set(['held']))
+  messages.push({ id: 'held', source: { rpcId: 'desktop' } })
+  assert.equal(publish('unowned'), undefined)
+  await s.ask('quick reply')
+  messages[0].source.rpcId = s.prompts.at(-1).requestId
+  assert.equal(publish('[file](result.pdf)'), undefined)
+  s.rt.state.exchangeTurns.a = [8]
+  assert.equal(publish('hidden'), undefined)
+  s.rt.state.exchangeTurns.a = []
+  const receipt = publish('paired')
+  assert.ok(receipt)
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: 'desktop' } })
+  s.emitEvent('a', 'step/start', { turn: 8, step: 2 })
+  s.rt.bindCodexReply('a', 0, 'paired', receipt)
+  s.commit(2, ['paired'])
+  await s.flush()
+  assert.deepEqual(s.fake.sent, [])
+})
+
+test('32 queued WeCom tasks cannot evict a running owner and overload is explicit before admission', async t => {
+  const s = await liveReview(t)
+  await s.open(1)
+  for (let i = 0; i < 32; i++) await s.ask('/queue task ' + i)
+  assert.equal((await s.rt.reviewRequest({ op: 'list' })).length, 33)
+  s.commit(1, ['first result'])
+  await s.wait(() => s.fake.sent.some(m => m.text === 'first result'))
+  for (let i = 32; i < 128; i++) await s.ask('/queue task ' + i)
+  await s.flush()
+  assert.equal(s.prompts.length, 128)
+  assert.match(s.fake.sent.at(-1).text, /Queue full|任务太多/)
+  s.emitEvent('a', 'turn/end', { turn: 8, reason: { kind: 'completed' } })
+  await s.ask('/queue now available')
+  assert.equal(s.prompts.length, 129)
+  assert.equal(s.fake.sent.filter(m => m.text === 'first result').length, 1)
+})

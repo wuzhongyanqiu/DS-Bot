@@ -379,6 +379,7 @@ export function install(rt) {
     while (queue.jobs.length > 0) {
       const job = queue.jobs[0]
       if (job.valid?.() === false) {
+        job.discard?.()
         queue.jobs.shift()
         continue
       }
@@ -386,6 +387,7 @@ export function install(rt) {
         if (job.prepared) {
           const content = await job.prepared
           if (!content || !job.valid()) {
+            job.discard?.()
             queue.jobs.shift()
             continue
           }
@@ -407,15 +409,27 @@ export function install(rt) {
           queue.jobs.shift()
           continue
         }
-        const how = failClass(error)
-        if (how === 'retry') {
+        if (runners.get(conn.id) !== runner || job.valid?.() === false) {
+          job.discard?.()
+          queue.jobs.shift()
+          continue
+        }
+        const uncertain = error?.unknown === true || (conn.platform === 'wecom' && error?.written === true)
+        const how = uncertain ? 'drop' : failClass(error)
+        if (how === 'retry' && (conn.platform !== 'wecom' || (job.retries ?? 0) < 6)) {
+          job.retries = (job.retries ?? 0) + 1
           const wait = Number(error?.retryAfter) > 0 ? error.retryAfter * 1000 : RETRY_MS
           queue.retry = setTimeout(() => { void drain(conn, chatKey) }, wait)
           queue.retry.unref?.()
           return
         }
+        job.failed?.(uncertain)
+        if (!job.failed && conn.platform === 'wecom' && !error?.stopped) {
+          rt.noteFailure?.({ source: 'im', code: uncertain ? 'wecom/unknown' : 'wecom/failed',
+            text: uncertain ? 'WeCom message receipt missing. No automatic resend.' : 'WeCom message delivery failed.' })
+        }
         queue.jobs.shift()
-        if (how === 'permanent') setStatus(conn.id, { state: 'error', error: String(error?.message ?? error).slice(0, 300) })
+        if (how === 'permanent' || how === 'retry') setStatus(conn.id, { state: 'error', error: conn.platform === 'wecom' ? 'WeCom delivery failed.' : String(error?.message ?? error).slice(0, 300) })
       }
     }
   }
@@ -525,6 +539,7 @@ export function install(rt) {
   const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey, soleDirect })
   rt.reviewRequest = reviews.request
   rt.publishCodexReply = reviews.publishAsync
+  rt.bindCodexReply = reviews.bindAsync
   rt.codexSteerResult = reviews.steerResult
 
   const onMessage = (conn) => async (msg) => {
@@ -564,8 +579,14 @@ export function install(rt) {
       return
     }
     const privateWeCom = conn.platform === 'wecom' && msg.chat.kind === 'direct' && target?.botId !== undefined
+    if (privateWeCom && !hasMedia && /^(?:暂停|取消|先暂停|暂停一下|先别继续|不用做了)\s*[。！!？?]*$/.test(body)) {
+      await sendText(conn, msg.chat, langKey().startsWith('zh')
+        ? '还没有停止。若要中断当前回合，请发 /stop。已启动的工具可能仍在运行。'
+        : 'No action taken. Send /stop to interrupt the current turn. Started tools may keep running.')
+      return
+    }
     if ((!hasMedia || !privateWeCom) && (/^\/stop(?:@\S+)?\s*$/.test(body)
-      || (privateWeCom && /^(?:停止|停下|停止当前任务|停止当前回合|停止执行)[。！!]*$/.test(body)))) {
+      || (privateWeCom && /^(?:先)?(?:停|停止|停下|停一下|停止当前任务|停止当前回合|停止执行)\s*[。！!]*$/.test(body)))) {
       if (target === undefined) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
@@ -617,7 +638,17 @@ export function install(rt) {
     }
     if (content.length === 0) return
     if (await reviews.start(conn, msg, target, content)) return
-    await rt.sendUser({ sessionId, content, requestId: `im:${conn.platform}:${randomUUID()}` })
+    try {
+      await rt.sendUser({ sessionId, content, requestId: `im:${conn.platform}:${randomUUID()}` })
+    } catch (error) {
+      if (!privateWeCom) throw error
+      enqueue(conn, msg.chat.key, {
+        chat: msg.chat, valid: () => fresh(conn.id) === conn && paired(conn, msg.sender.id)
+          && conn.chats[msg.chat.key] === chat && resolveTarget(conn, chat)?.botId === target.botId,
+        text: langKey().startsWith('zh') ? '未确认消息是否提交，请先核对桌面对话。' : 'Submission unconfirmed. Please check the desktop chat.',
+      })
+      rt.noteFailure?.({ source: 'im', code: 'wecom/submission', text: 'WeCom submission unconfirmed.' })
+    }
   }
 
   const onAction = (conn) => async (action) => {

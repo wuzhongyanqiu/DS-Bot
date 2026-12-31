@@ -233,8 +233,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     live.push = (event) => {
       live.armIdle()
-      if (event.type === 'text' && live.state === 'suspended' && live.steered.size) {
+      if (event.type === 'text' && !live.dead && live.state === 'suspended' && live.steered.size) {
         this.deps.rt?.showSteer?.(sessionId, event.text)
+        // No adapter stream is open during execute(). Keep the receipt on
+        // this exact event so its later history pass can bind the real slot.
+        if (event.delivery === 'async' && event.text.trim() && live.spec.kind === 'codex' && live.pending.size) {
+          const ahead = live.events.filter(e => e.type === 'text' && e.text.trim())
+          const safe = ahead.length < 32 && ahead.every(e => e.posted)
+            && !live.events.some(e => ['call', 'permission', 'done', 'error', 'steer'].includes(e.type))
+          if (safe) event.posted = this.deps.rt?.publishCodexReply?.(sessionId, ahead.length, event.text, live.steered)
+        }
       }
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
@@ -666,6 +674,7 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           live.push({ type: 'activity', own: true, text: '▸ Codex could not steer this turn. Follow-up queued.' })
           live.queue.push({ blocks, effort })
+          for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, 'queued')
           return
         }
         if (active() && live.steered.size && live.state === 'suspended') live.receivedAt = Date.now()
@@ -673,6 +682,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         return
       }
       live.queue.push({ blocks, effort })
+      for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, 'queued')
     }
     live.steering = (live.steering ?? Promise.resolve()).then(steer)
   }
@@ -787,7 +797,8 @@ export class LocalAgentAdapter extends LlmAdapter {
           yield { type: 'text-delta', index: textIndex, text: event.text }
           if (live.spec?.kind === 'codex' && event.text.trim()) {
             if (event.delivery === 'async' && !live.dead && !options.signal?.aborted) {
-              this.deps.rt?.publishCodexReply?.(live.sessionId, answerIndex, event.text)
+              if (event.posted) this.deps.rt?.bindCodexReply?.(live.sessionId, answerIndex, event.text, event.posted)
+              else this.deps.rt?.publishCodexReply?.(live.sessionId, answerIndex, event.text)
             }
             answerIndex++
           }

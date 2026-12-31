@@ -249,3 +249,73 @@ test('private text reaches Codex during execute and cannot answer or repeat the 
   assert.equal(rt.steerPreview('private'), undefined)
   assert.deepEqual(events('assistant/message').flatMap(e => e.data.message.content).filter(b => b.type === 'text').map(b => b.text), ['reply', 'original-done'])
 })
+
+test('a paired WeCom follow-up arrives during execute, then commits once at the real history position', async t => {
+  const { createReviews } = await import('../src/host/im/reviews.js')
+  const release = Promise.withResolvers()
+  const running = Promise.withResolvers()
+  const tool = {
+    name: 'held_reply', description: 'Hold a reply', parameters: { type: 'object', properties: {} }, output,
+    async execute() { running.resolve(); await release.promise; return 'real-result' },
+  }
+  const { agent, of, events, finish, text, rt, adapter } = await setup(t, { tool })
+  const conn = { id: 'c', platform: 'wecom', chats: { one: { kind: 'direct' } } }
+  const target = { botId: 'bot' }
+  const chat = { kind: 'direct', key: 'one' }
+  const sent = []
+  const requests = []
+  Object.assign(rt, {
+    state: { exchangeTurns: {} }, readOnly: () => undefined, chatOf: () => 'private',
+    workDirOf: () => tmpdir(), inData: () => true, botOf: () => ({ name: 'Bot' }), redactSecrets: value => value,
+    sendUser: async request => { requests.push(request) },
+  })
+  const reviews = createReviews(rt, {
+    connection: () => conn, resolveTarget: () => target, language: () => 'zh',
+    paired: () => true, soleDirect: () => true,
+    enqueue: async (_, key, job) => {
+      assert.equal(key, 'one')
+      const content = job.prepared ? await job.prepared : job
+      if (content && job.valid()) { sent.push(content.text); job.after?.() }
+    },
+  })
+  rt.publishCodexReply = reviews.publishAsync
+  rt.bindCodexReply = reviews.bindAsync
+  rt.codexSteerResult = reviews.steerResult
+  const admit = async text => {
+    await reviews.start(conn, { chat, sender: { id: 'one' }, text }, target, [{ type: 'text', text }])
+    return { kind: 'user', rpcId: requests.at(-1).requestId }
+  }
+  const owner = await admit('original')
+  reviews.event({ id: 'private' }, { type: 'user/message', data: { source: owner } })
+  rt.ctx.on('session/event', (session, event) => {
+    const posted = reviews.event(session, event)
+    if (event.type !== 'assistant/message') return
+    let i = 0
+    for (const block of event.data.message.content) {
+      if (block.type === 'text' && block.text.trim() && posted?.[i++] !== block.text) reviews.answer(session.id, block.text, event.seq)
+    }
+  })
+  const loop = adapter.live.get('private').mcp
+  const response = fetch(loop.url, {
+    method: 'POST', headers: { authorization: 'Bearer ' + loop.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool.name, arguments: {} } }),
+  }).then(r => r.text())
+  try {
+    await running.promise
+    const source = await admit('quick question')
+    agent.steer(createUserMessage({ content: [{ type: 'text', text: 'quick question' }], source }))
+    await until(() => of('turn/steer').length === 1)
+    text('quick answer')
+    await until(() => sent.length === 1)
+    assert.deepEqual(sent, ['quick answer'])
+    assert.equal(events('tool/result').length, 0)
+  } finally { release.resolve() }
+  assert.match(await response, /real-result/)
+  text('finished')
+  finish()
+  await until(() => agent.status === 'idle')
+  await until(() => sent.length >= 2)
+  assert.deepEqual(sent, ['quick answer', 'finished'])
+  assert.deepEqual(events('assistant/message').flatMap(e => e.data.message.content).filter(b => b.type === 'text').map(b => b.text), sent)
+  assert.equal(of('turn/start').length, 1)
+})

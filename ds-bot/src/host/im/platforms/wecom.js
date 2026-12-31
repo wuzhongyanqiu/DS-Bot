@@ -237,6 +237,9 @@ export default {
       return true
     }
     const rejectPending = (error) => {
+      // Only entries already written to the wire live here. The caller
+      // distinguishes these from a send that never left this process.
+      error.written = true
       for (const list of pending.values()) {
         for (const held of list) held.reject(error)
       }
@@ -579,8 +582,9 @@ export default {
     handlers.onStatus({ state: 'connecting' })
     void open()
 
-    const sendChunk = async (chatKey, body, previousMessageId) => {
+    const sendChunk = async (chatKey, body, previousMessageId, valid) => {
       for (;;) {
+        if (valid?.() === false) throw stoppedError()
         if (stopped || stopping.signal.aborted) {
           throw new Error('WeCom connection stopped before the send was acknowledged')
         }
@@ -598,6 +602,7 @@ export default {
         // is retired and later sends fall back cleanly to aibot_send_msg with a
         // fresh unique req_id instead of sharing the poisoned id with a late ack.
         const outcome = await serializePassive(reqId, async () => {
+          if (valid?.() === false) throw stoppedError()
           if (stopped || stopping.signal.aborted) {
             throw new Error('WeCom connection stopped before the send was acknowledged')
           }
@@ -658,7 +663,7 @@ export default {
           // reply across several frames on the same req_id, so the id is reused
           // for every chunk rather than spent once — but only within its window,
           // inside the socket session that issued it, and never after a timeout.
-          messageId = await sendChunk(chat.key, body, messageId)
+          messageId = await sendChunk(chat.key, body, messageId, message.valid)
           count += 1
           delivered.set(message, { text: String(text ?? ''), count, messageId })
         }
@@ -672,7 +677,7 @@ export default {
             checkbox: { question_key: 'choice', mode: 0, option_list: labels },
             submit_button: { text: '确认 / OK', key: 'choice-submit' },
           }
-          try { messageId = await sendChunk(chat.key, { msgtype: 'template_card', template_card: card }, messageId) }
+          try { messageId = await sendChunk(chat.key, { msgtype: 'template_card', template_card: card }, messageId, message.valid) }
           catch { env.log?.warn?.('ds-bot im: WeCom choice card unavailable, use the numbered message') }
         }
         delivered.delete(message)
