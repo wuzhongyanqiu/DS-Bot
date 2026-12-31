@@ -18,17 +18,21 @@ export const enterSteers = (event, input) => event.key === 'Enter'
   && steerable(input)
 
 // Steers the user's queued messages in FIFO order, like the queue dock's steer
-// button per row. An Agent that stopped between read and steer
-// (session/steer-unavailable) or a row it already claimed
-// (session/queue-item-not-found) converges silently; anything else reports.
+// button per row. Never include late arrivals. Losing a race for one row
+// must not leave unrelated later rows behind.
 export const steerQueued = async (session) => {
   try {
-    const queued = session.projections.faceOf('inbox').getSnapshot()?.['next-turn'] ?? []
-    for (const item of queued) {
-      if (item.source?.kind !== 'user') continue
-      const result = await session.updateQueue(item.id, { kind: 'steer' })
-      if (result.ok) continue
-      return result.error.code === 'session/steer-unavailable' || result.error.code === 'session/queue-item-not-found' ? 'done' : 'failed'
+    const inbox = session.projections.faceOf('inbox')
+    const rows = () => (inbox.getSnapshot()?.['next-turn'] ?? []).filter(row => row.source?.kind === 'user')
+    const selected = rows().map(row => row.id)
+    for (const [index, id] of selected.entries()) {
+      if (index && !rows().some(row => row.id === id)) continue
+      const result = await session.updateQueue(id, { kind: 'steer' })
+      if (result.ok || result.error?.code === 'session/queue-item-not-found') continue
+      if (result.error?.code !== 'session/steer-unavailable') return 'failed'
+      const left = new Set(selected.slice(index))
+      const remaining = rows().filter(row => left.has(row.id)).length
+      return remaining ? { remaining } : 'done'
     }
     return 'done'
   } catch {

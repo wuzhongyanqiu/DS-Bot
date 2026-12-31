@@ -529,6 +529,11 @@ var JA = {
   "Contains non-text content, so editing is not supported yet": "テキスト以外のコンテンツが含まれているため、編集にはまだ対応していません",
   "Save queued message": "待機中のメッセージを保存",
   "Cancel editing": "編集をキャンセル",
+  "The original may have started. Your edit is a separate draft.": "元のメッセージは処理中の可能性があります。編集内容は下書きとして残っています。",
+  "Send as follow-up": "補足として送信",
+  "Discard draft": "下書きを破棄",
+  "Couldn’t confirm delivery. Check the chat before resending.": "送信を確認できません。再送する前にチャットを確認してください。",
+  "Steering stopped. Still queued: {n}.": "割り込みを停止しました。残り {n} 件が待機中です。",
   "Delete queued message": "待機中のメッセージを削除",
   "Steer queued message": "割り込み送信",
   "Only while a turn is running": "ターンの実行中のみ割り込み送信できます",
@@ -2857,6 +2862,11 @@ var KO = {
   "Contains non-text content, so editing is not supported yet": "텍스트가 아닌 콘텐츠가 포함되어 있어 아직 편집할 수 없습니다",
   "Save queued message": "대기 중인 메시지 저장",
   "Cancel editing": "편집 취소",
+  "The original may have started. Your edit is a separate draft.": "원래 메시지의 처리가 시작되었을 수 있습니다. 수정 내용은 초안으로 남아 있습니다.",
+  "Send as follow-up": "추가 메시지로 보내기",
+  "Discard draft": "초안 삭제",
+  "Couldn’t confirm delivery. Check the chat before resending.": "전송 여부를 확인할 수 없습니다. 다시 보내기 전에 채팅을 확인하세요.",
+  "Steering stopped. Still queued: {n}.": "끼어들기가 중단되었습니다. 아직 대기 중인 메시지는 {n}개입니다.",
   "Delete queued message": "대기 중인 메시지 삭제",
   "Steer queued message": "즉시 끼어들어 전송",
   "Only while a turn is running": "실행 중에만 끼어들어 전송 가능",
@@ -5223,6 +5233,11 @@ var ES = {
   "Contains non-text content, so editing is not supported yet": "Contiene contenido que no es texto, por lo que aún no se puede editar",
   "Save queued message": "Guardar mensaje en cola",
   "Cancel editing": "Cancelar edición",
+  "The original may have started. Your edit is a separate draft.": "Puede que la solicitud original ya esté en curso. Tu edición se conserva como borrador.",
+  "Send as follow-up": "Enviar como seguimiento",
+  "Discard draft": "Descartar borrador",
+  "Couldn’t confirm delivery. Check the chat before resending.": "No se confirmó la entrega. Revisa el chat antes de volver a enviar.",
+  "Steering stopped. Still queued: {n}.": "Se detuvo la intervención. Mensajes en cola: {n}.",
   "Delete queued message": "Eliminar mensaje en cola",
   "Steer queued message": "Enviar ahora",
   "Only while a turn is running": "Solo mientras hay un turno en curso",
@@ -7582,6 +7597,11 @@ var FR = {
   "Contains non-text content, so editing is not supported yet": "Contient des éléments non textuels, la modification n’est pas encore prise en charge",
   "Save queued message": "Enregistrer le message en file d’attente",
   "Cancel editing": "Annuler la modification",
+  "The original may have started. Your edit is a separate draft.": "Le traitement du message initial a peut-être commencé. Votre modification est conservée comme brouillon.",
+  "Send as follow-up": "Envoyer en complément",
+  "Discard draft": "Supprimer le brouillon",
+  "Couldn’t confirm delivery. Check the chat before resending.": "Envoi non confirmé. Vérifiez la discussion avant de renvoyer le message.",
+  "Steering stopped. Still queued: {n}.": "Intervention arrêtée. Messages en attente : {n}.",
   "Delete queued message": "Supprimer le message en file d’attente",
   "Steer queued message": "Envoyer maintenant",
   "Only while a turn is running": "Uniquement lorsqu’un tour est en cours",
@@ -9910,6 +9930,11 @@ var DE = {
   "Contains non-text content, so editing is not supported yet": "Enthält Nicht-Text-Inhalte und kann noch nicht bearbeitet werden",
   "Save queued message": "Eingereihte Nachricht speichern",
   "Cancel editing": "Bearbeitung abbrechen",
+  "The original may have started. Your edit is a separate draft.": "Die ursprüngliche Nachricht wird möglicherweise bereits bearbeitet. Deine Änderung bleibt als Entwurf erhalten.",
+  "Send as follow-up": "Als Ergänzung senden",
+  "Discard draft": "Entwurf verwerfen",
+  "Couldn’t confirm delivery. Check the chat before resending.": "Zustellung unbestätigt. Prüfe vor dem erneuten Senden den Chat.",
+  "Steering stopped. Still queued: {n}.": "Einschub beendet. Noch in der Warteschlange: {n}.",
   "Delete queued message": "Eingereihte Nachricht löschen",
   "Steer queued message": "Sofort einschieben",
   "Only while a turn is running": "Nur während eines laufenden Durchgangs möglich",
@@ -12264,6 +12289,11 @@ var ZH = {
   "Contains non-text content, so editing is not supported yet": "包含非文本内容，暂不支持编辑",
   "Save queued message": "保存排队消息",
   "Cancel editing": "取消编辑",
+  "The original may have started. Your edit is a separate draft.": "原消息可能已开始处理。修改内容已保留为草稿。",
+  "Send as follow-up": "作为补充发送",
+  "Discard draft": "丢弃草稿",
+  "Couldn’t confirm delivery. Check the chat before resending.": "未能确认是否送达，请先检查聊天记录再重发。",
+  "Steering stopped. Still queued: {n}.": "插话已停止，仍有 {n} 条消息在排队。",
   "Delete queued message": "删除排队消息",
   "Steer queued message": "插话发送",
   "Only while a turn is running": "仅运行中可插话发送",
@@ -36213,12 +36243,17 @@ var steerable = (input) => input !== void 0 && input.phase === "plain" && input.
 var enterSteers = (event, input) => event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.getModifierState?.("AltGraph") && !event.isComposing && event.keyCode !== 229 && !event.repeat && steerable(input);
 var steerQueued = async (session) => {
   try {
-    const queued = session.projections.faceOf("inbox").getSnapshot()?.["next-turn"] ?? [];
-    for (const item of queued) {
-      if (item.source?.kind !== "user") continue;
-      const result = await session.updateQueue(item.id, { kind: "steer" });
-      if (result.ok) continue;
-      return result.error.code === "session/steer-unavailable" || result.error.code === "session/queue-item-not-found" ? "done" : "failed";
+    const inbox = session.projections.faceOf("inbox");
+    const rows2 = () => (inbox.getSnapshot()?.["next-turn"] ?? []).filter((row) => row.source?.kind === "user");
+    const selected = rows2().map((row) => row.id);
+    for (const [index, id] of selected.entries()) {
+      if (index && !rows2().some((row) => row.id === id)) continue;
+      const result = await session.updateQueue(id, { kind: "steer" });
+      if (result.ok || result.error?.code === "session/queue-item-not-found") continue;
+      if (result.error?.code !== "session/steer-unavailable") return "failed";
+      const left = new Set(selected.slice(index));
+      const remaining = rows2().filter((row) => left.has(row.id)).length;
+      return remaining ? { remaining } : "done";
     }
     return "done";
   } catch {
@@ -41871,7 +41906,7 @@ function Preview({ text, renderFactorySlot }) {
   const rendered = renderFactorySlot?.("conversation.user.text", { text, facts: QUEUE_TEXT_FACTS, interactive: false, ellipsis: true });
   return (0, import_react67.createElement)("span", { className: "bt-queue-preview" }, rendered ?? text);
 }
-function EditField({ text, onChange, onSave, onCancel }) {
+function EditField({ text, onChange, onSave, onCancel, readOnly }) {
   const field = (0, import_react67.useRef)(null);
   (0, import_react67.useEffect)(() => {
     const node = field.current;
@@ -41884,14 +41919,16 @@ function EditField({ text, onChange, onSave, onCancel }) {
     ref: field,
     className: "bt-queue-edit",
     value: text,
+    readOnly,
     rows: 1,
     "aria-label": t("Edit queued message"),
     onChange: (event) => onChange(event.target.value),
     onKeyDown: (event) => {
-      if (event.key === "Escape") {
+      if (readOnly || event.nativeEvent.isComposing || event.keyCode === 229) return;
+      if (event.key === "Escape" && onCancel) {
         event.stopPropagation();
         onCancel();
-      } else if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      } else if (event.key === "Enter" && !event.shiftKey && onSave) {
         event.preventDefault();
         onSave();
       }
@@ -41901,7 +41938,7 @@ function EditField({ text, onChange, onSave, onCancel }) {
 function RowButton({ label, title, disabled, onClick, children }) {
   return (0, import_react67.createElement)("button", { type: "button", className: "bt-queue-action", "aria-label": label, title: title ?? label, disabled, onClick }, children);
 }
-function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+function QueueDock({ queueSessionId, useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.("inbox");
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE;
   const queue = (0, import_react67.useMemo)(() => {
@@ -41916,15 +41953,16 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
   const rowCount = queue.length + pendingQueue.length;
   const running = useSession?.((s) => s.running) === true;
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === void 0 || s.subagent.address?.mode === "continuable") ?? true;
-  const [editing, setEditing] = (0, import_react67.useState)(null);
+  const [draft, setEditing] = (0, import_react67.useState)(null);
+  const editing = draft?.session === queueSessionId ? draft : null;
+  const detached = editing && (editing.detached || !queueMutable || !queue.some((row) => row.id === editing.id && textOf(row.content) === editing.original));
   const [busy, setBusy] = (0, import_react67.useState)(null);
   const [collapsed, setCollapsed] = (0, import_react67.useState)(true);
   const listId = (0, import_react67.useId)();
   (0, import_react67.useEffect)(() => {
     if (rowCount === 0 && !collapsed) setCollapsed(true);
-    if (editing !== null && (!queueMutable || !queue.some((row) => row.id === editing.id))) setEditing(null);
-  }, [collapsed, editing, queue, queueMutable, rowCount]);
-  if (rowCount === 0) return null;
+  }, [collapsed, rowCount]);
+  if (rowCount === 0 && !editing) return null;
   const interactionActive = queueMutable && (editing !== null || busy !== null);
   const expanded = !collapsed || interactionActive;
   const listVisible = rowCount === 1 || expanded;
@@ -41932,11 +41970,13 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
     setBusy(itemId);
     try {
       const result = await updateQueue(itemId, action);
-      if (result && result.ok === false && result.error?.code !== "session/queue-item-not-found" && result.error?.code !== "session/steer-unavailable") {
-        actions.reportError(new Error(failure), "queue");
-        return false;
+      if (result?.ok === true) return true;
+      if (result?.error?.code === "session/queue-item-not-found" || result?.error?.code === "session/steer-unavailable") {
+        if (action.kind === "edit") setEditing((current) => current === editing ? { ...current, detached: true } : current);
+        else if (result.error.code === "session/queue-item-not-found") return true;
       }
-      return true;
+      actions.reportError(new Error(failure), "queue");
+      return false;
     } catch {
       actions.reportError(new Error(failure), "queue");
       return false;
@@ -41945,15 +41985,48 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
     }
   };
   const saveEdit = async () => {
-    if (editing === null || editing.text.trim() === "") return;
-    if (await applyAction(editing.id, { kind: "edit", content: [{ type: "text", text: editing.text }] }, t("Couldn’t edit the queued message — it may have started already."))) setEditing(null);
+    if (!editing || detached || busy !== null || editing.text.trim() === "") return;
+    if (await applyAction(editing.id, { kind: "edit", content: [{ type: "text", text: editing.text }] }, t("Couldn’t edit the queued message — it may have started already."))) {
+      setEditing((current) => current === editing ? null : current);
+    }
   };
+  const sendDraft = async () => {
+    if (!detached || !queueMutable || !queueSessionId || busy !== null || !editing.text.trim()) return;
+    setBusy(editing.id);
+    try {
+      await actions.send(queueSessionId, editing.text);
+      setEditing((current) => current === editing ? null : current);
+    } catch {
+      actions.reportError(new Error(t("Couldn’t confirm delivery. Check the chat before resending.")), "queue");
+    } finally {
+      setBusy(null);
+    }
+  };
+  const field = editing && (0, import_react67.createElement)(EditField, {
+    text: editing.text,
+    readOnly: busy !== null,
+    onChange: (text) => setEditing({ ...editing, text }),
+    onSave: detached ? void 0 : saveEdit,
+    onCancel: detached ? void 0 : () => setEditing(null)
+  });
   return (0, import_react67.createElement)(
     "div",
     { className: "bt-queue-dock", "data-queue-dock": "" },
     (0, import_react67.createElement)(
       "div",
       { className: "bt-queue-panel" },
+      detached && (0, import_react67.createElement)(
+        "div",
+        { className: "bt-queue-draft" },
+        (0, import_react67.createElement)("span", { role: "status" }, t("The original may have started. Your edit is a separate draft.")),
+        field,
+        (0, import_react67.createElement)(
+          "div",
+          { className: "bt-queue-actions" },
+          (0, import_react67.createElement)("button", { type: "button", disabled: busy !== null || !queueMutable || !queueSessionId || !editing.text.trim(), onClick: sendDraft }, t("Send as follow-up")),
+          (0, import_react67.createElement)("button", { type: "button", disabled: busy !== null, onClick: () => setEditing(null) }, t("Discard draft"))
+        )
+      ),
       rowCount > 1 && (0, import_react67.createElement)(
         "button",
         { type: "button", className: "bt-queue-head", "aria-controls": listId, "aria-expanded": expanded, disabled: interactionActive, onClick: () => setCollapsed((value) => !value) },
@@ -41972,7 +42045,7 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
             "li",
             { key: row.id, className: "bt-queue-row" },
             rowCount === 1 && (0, import_react67.createElement)("span", { className: "bt-queue-lead", "aria-hidden": true }, (0, import_react67.createElement)(QueueIcon)),
-            editing?.id === row.id ? (0, import_react67.createElement)(EditField, { text: editing.text, onChange: (text2) => setEditing({ id: row.id, text: text2 }), onSave: saveEdit, onCancel: () => setEditing(null) }) : (0, import_react67.createElement)(
+            !detached && editing?.id === row.id ? field : (0, import_react67.createElement)(
               import_react67.Fragment,
               null,
               attachments.length > 0 && (0, import_react67.createElement)(
@@ -41985,7 +42058,7 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
             queueMutable && (0, import_react67.createElement)(
               "div",
               { className: "bt-queue-actions" },
-              editing?.id === row.id ? (0, import_react67.createElement)(
+              !detached && editing?.id === row.id ? (0, import_react67.createElement)(
                 import_react67.Fragment,
                 null,
                 (0, import_react67.createElement)(RowButton, { label: t("Save queued message"), disabled: busy !== null || editing.text.trim() === "", onClick: saveEdit }, (0, import_react67.createElement)(CheckIcon)),
@@ -41993,8 +42066,8 @@ function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFa
               ) : (0, import_react67.createElement)(
                 import_react67.Fragment,
                 null,
-                (0, import_react67.createElement)(RowButton, { label: t("Edit queued message"), title: text === null ? t("Contains non-text content, so editing is not supported yet") : void 0, disabled: busy !== null || text === null, onClick: () => {
-                  if (text !== null) setEditing({ id: row.id, text });
+                (0, import_react67.createElement)(RowButton, { label: t("Edit queued message"), title: text === null ? t("Contains non-text content, so editing is not supported yet") : void 0, disabled: busy !== null || editing !== null || text === null, onClick: () => {
+                  if (text !== null) setEditing({ session: queueSessionId, id: row.id, text, original: text });
                 } }, (0, import_react67.createElement)(PencilIcon)),
                 (0, import_react67.createElement)(RowButton, { label: t("Delete queued message"), disabled: busy !== null, onClick: () => applyAction(row.id, { kind: "remove" }, t("Couldn’t delete the queued message — it may have started already.")) }, (0, import_react67.createElement)(TrashIcon)),
                 (0, import_react67.createElement)(RowButton, { label: t("Steer queued message"), title: running ? void 0 : t("Only while a turn is running"), disabled: busy !== null || !running, onClick: () => applyAction(row.id, { kind: "steer" }, t("Couldn’t steer the queued message. Try again.")) }, (0, import_react67.createElement)(ArrowUpIcon))
@@ -42049,6 +42122,11 @@ var QUEUE_CSS = `
 .bt-queue-preview{min-width:0;flex:auto;font-size:13px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-queue-edit{min-width:0;flex:auto;box-sizing:border-box;border:0;outline:none;resize:none;background:none;color:var(--bt-ink);font:inherit;font-size:13px;line-height:20px;max-height:120px;padding:4px 0}
 .bt-queue-actions{flex:none;display:flex;align-items:center;gap:10px}
+.bt-queue-draft{display:flex;flex-direction:column;gap:4px;padding:8px 12px;color:var(--bt-ink-2);font-size:13px}
+.bt-queue-draft .bt-queue-actions{flex-wrap:wrap}
+.bt-queue-draft button{min-height:30px;border:0;border-radius:var(--dsw-radius-sm,6px);padding:4px 8px;font:inherit;cursor:pointer;color:var(--bt-ink);background:var(--bt-hover)}
+.bt-queue-draft button:first-child{color:var(--bt-accent)}
+.bt-queue-draft button:disabled{opacity:.45;cursor:default}
 .bt-queue-status{flex:none;font-size:13px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-queue-action{width:28px;height:28px;border:0;border-radius:999px;background:none;color:var(--bt-ink-3);cursor:pointer;display:grid;place-items:center;padding:0}
 .bt-queue-action:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink-2)}
@@ -42992,6 +43070,7 @@ function apply(ctx) {
   }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
+    queueSessionId: sessionId,
     updateQueue: async (itemId, action) => await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment)
   });
@@ -43049,8 +43128,11 @@ function apply(ctx) {
   actions.steerQueued = async (sessionId) => {
     const session = ctx.sessions.binding(sessionId)?.session;
     if (session === void 0) return;
-    if (await steerQueued(session) === "failed") {
+    const result = await steerQueued(session);
+    if (result === "failed") {
       actions.reportError(new Error(t("Couldn’t steer the queued messages. Try again.")), "steer-queue");
+    } else if (result.remaining) {
+      actions.reportError(new Error(t("Steering stopped. Still queued: {n}.", { n: result.remaining })), "steer-queue");
     }
   };
   actions.canOpenTerminal = () => ctx.get("sidebarRight") !== void 0 && ctx.get("sidebarRightTabs")?.get("terminal") !== void 0;

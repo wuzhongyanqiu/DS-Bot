@@ -932,6 +932,7 @@ export function apply(ctx) {
   // injects them (the session facade and the conversation service).
   const queueFace = (sessionId) => ({
     ...face(),
+    queueSessionId: sessionId,
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
@@ -989,8 +990,11 @@ export function apply(ctx) {
   actions.steerQueued = async (sessionId) => {
     const session = ctx.sessions.binding(sessionId)?.session
     if (session === undefined) return
-    if (await steerQueued(session) === 'failed') {
+    const result = await steerQueued(session)
+    if (result === 'failed') {
       actions.reportError(new Error(t('Couldn’t steer the queued messages. Try again.')), 'steer-queue')
+    } else if (result.remaining) {
+      actions.reportError(new Error(t('Steering stopped. Still queued: {n}.', { n: result.remaining })), 'steer-queue')
     }
   }
   // A terminal tab in DSH's right column, only where the terminal plugin

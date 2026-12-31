@@ -66,7 +66,7 @@ function Preview({ text, renderFactorySlot }) {
   return h('span', { className: 'bt-queue-preview' }, rendered ?? text)
 }
 
-function EditField({ text, onChange, onSave, onCancel }) {
+function EditField({ text, onChange, onSave, onCancel, readOnly }) {
   const field = useRef(null)
   useEffect(() => {
     const node = field.current
@@ -79,12 +79,14 @@ function EditField({ text, onChange, onSave, onCancel }) {
     ref: field,
     className: 'bt-queue-edit',
     value: text,
+    readOnly,
     rows: 1,
     'aria-label': t('Edit queued message'),
     onChange: event => onChange(event.target.value),
     onKeyDown: (event) => {
-      if (event.key === 'Escape') { event.stopPropagation(); onCancel() }
-      else if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); onSave() }
+      if (readOnly || event.nativeEvent.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape' && onCancel) { event.stopPropagation(); onCancel() }
+      else if (event.key === 'Enter' && !event.shiftKey && onSave) { event.preventDefault(); onSave() }
     },
   })
 }
@@ -96,7 +98,7 @@ function RowButton({ label, title, disabled, onClick, children }) {
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+export function QueueDock({ queueSessionId, useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.('inbox')
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
   const queue = useMemo(() => {
@@ -111,15 +113,16 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
   const rowCount = queue.length + pendingQueue.length
   const running = useSession?.((s) => s.running) === true
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === undefined || s.subagent.address?.mode === 'continuable') ?? true
-  const [editing, setEditing] = useState(null)
+  const [draft, setEditing] = useState(null)
+  const editing = draft?.session === queueSessionId ? draft : null
+  const detached = editing && (editing.detached || !queueMutable || !queue.some(row => row.id === editing.id && textOf(row.content) === editing.original))
   const [busy, setBusy] = useState(null)
   const [collapsed, setCollapsed] = useState(true)
   const listId = useId()
   useEffect(() => {
     if (rowCount === 0 && !collapsed) setCollapsed(true)
-    if (editing !== null && (!queueMutable || !queue.some(row => row.id === editing.id))) setEditing(null)
-  }, [collapsed, editing, queue, queueMutable, rowCount])
-  if (rowCount === 0) return null
+  }, [collapsed, rowCount])
+  if (rowCount === 0 && !editing) return null
   const interactionActive = queueMutable && (editing !== null || busy !== null)
   const expanded = !collapsed || interactionActive
   const listVisible = rowCount === 1 || expanded
@@ -127,15 +130,13 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
     setBusy(itemId)
     try {
       const result = await updateQueue(itemId, action)
-      // A row the Agent already claimed converges by itself — it left the queue,
-      // or goes with the next turn either way.
-      if (result && result.ok === false
-        && result.error?.code !== 'session/queue-item-not-found'
-        && result.error?.code !== 'session/steer-unavailable') {
-        actions.reportError(new Error(failure), 'queue')
-        return false
+      if (result?.ok === true) return true
+      if (result?.error?.code === 'session/queue-item-not-found' || result?.error?.code === 'session/steer-unavailable') {
+        if (action.kind === 'edit') setEditing(current => current === editing ? { ...current, detached: true } : current)
+        else if (result.error.code === 'session/queue-item-not-found') return true
       }
-      return true
+      actions.reportError(new Error(failure), 'queue')
+      return false
     } catch {
       actions.reportError(new Error(failure), 'queue')
       return false
@@ -144,11 +145,33 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
     }
   }
   const saveEdit = async () => {
-    if (editing === null || editing.text.trim() === '') return
-    if (await applyAction(editing.id, { kind: 'edit', content: [{ type: 'text', text: editing.text }] }, t('Couldn’t edit the queued message — it may have started already.'))) setEditing(null)
+    if (!editing || detached || busy !== null || editing.text.trim() === '') return
+    if (await applyAction(editing.id, { kind: 'edit', content: [{ type: 'text', text: editing.text }] }, t('Couldn’t edit the queued message — it may have started already.'))) {
+      setEditing(current => current === editing ? null : current)
+    }
   }
+  const sendDraft = async () => {
+    if (!detached || !queueMutable || !queueSessionId || busy !== null || !editing.text.trim()) return
+    setBusy(editing.id)
+    try {
+      await actions.send(queueSessionId, editing.text)
+      setEditing(current => current === editing ? null : current)
+    } catch {
+      actions.reportError(new Error(t('Couldn’t confirm delivery. Check the chat before resending.')), 'queue')
+    } finally {
+      setBusy(null)
+    }
+  }
+  const field = editing && h(EditField, { text: editing.text, readOnly: busy !== null,
+    onChange: text => setEditing({ ...editing, text }), onSave: detached ? undefined : saveEdit, onCancel: detached ? undefined : () => setEditing(null) })
   return h('div', { className: 'bt-queue-dock', 'data-queue-dock': '' },
     h('div', { className: 'bt-queue-panel' },
+      detached && h('div', { className: 'bt-queue-draft' },
+        h('span', { role: 'status' }, t('The original may have started. Your edit is a separate draft.')),
+        field,
+        h('div', { className: 'bt-queue-actions' },
+          h('button', { type: 'button', disabled: busy !== null || !queueMutable || !queueSessionId || !editing.text.trim(), onClick: sendDraft }, t('Send as follow-up')),
+          h('button', { type: 'button', disabled: busy !== null, onClick: () => setEditing(null) }, t('Discard draft')))),
       rowCount > 1 && h('button', { type: 'button', className: 'bt-queue-head', 'aria-controls': listId, 'aria-expanded': expanded, disabled: interactionActive, onClick: () => setCollapsed(value => !value) },
         h('span', { className: 'bt-queue-lead', 'aria-hidden': true }, h(QueueIcon)),
         h('span', { className: 'bt-queue-count' }, t('{n} queued messages', { n: rowCount })),
@@ -160,8 +183,8 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
           const text = textOf(row.content)
           return h('li', { key: row.id, className: 'bt-queue-row' },
             rowCount === 1 && h('span', { className: 'bt-queue-lead', 'aria-hidden': true }, h(QueueIcon)),
-            editing?.id === row.id
-              ? h(EditField, { text: editing.text, onChange: text => setEditing({ id: row.id, text }), onSave: saveEdit, onCancel: () => setEditing(null) })
+            !detached && editing?.id === row.id
+              ? field
               : h(Fragment, null,
                 attachments.length > 0 && h('span', { className: 'bt-queue-attachments' },
                   attachments.map((item, index) => item.type === 'image'
@@ -169,12 +192,12 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
                     : h(QueueFile, { key: `${item.attachment.attachmentId}:${item.attachment.name}:${index}`, attachment: item.attachment, label: t('Queued file {name}', { name: item.attachment.name }) }))),
                 h(Preview, { text: row.content.filter(block => block.type === 'text').map(block => block.text).join(''), renderFactorySlot })),
             queueMutable && h('div', { className: 'bt-queue-actions' },
-              editing?.id === row.id
+              !detached && editing?.id === row.id
                 ? h(Fragment, null,
                   h(RowButton, { label: t('Save queued message'), disabled: busy !== null || editing.text.trim() === '', onClick: saveEdit }, h(CheckIcon)),
                   h(RowButton, { label: t('Cancel editing'), disabled: busy !== null, onClick: () => setEditing(null) }, h(CloseIcon)))
                 : h(Fragment, null,
-                  h(RowButton, { label: t('Edit queued message'), title: text === null ? t('Contains non-text content, so editing is not supported yet') : undefined, disabled: busy !== null || text === null, onClick: () => { if (text !== null) setEditing({ id: row.id, text }) } }, h(PencilIcon)),
+                  h(RowButton, { label: t('Edit queued message'), title: text === null ? t('Contains non-text content, so editing is not supported yet') : undefined, disabled: busy !== null || editing !== null || text === null, onClick: () => { if (text !== null) setEditing({ session: queueSessionId, id: row.id, text, original: text }) } }, h(PencilIcon)),
                   h(RowButton, { label: t('Delete queued message'), disabled: busy !== null, onClick: () => applyAction(row.id, { kind: 'remove' }, t('Couldn’t delete the queued message — it may have started already.')) }, h(TrashIcon)),
                   h(RowButton, { label: t('Steer queued message'), title: running ? undefined : t('Only while a turn is running'), disabled: busy !== null || !running, onClick: () => applyAction(row.id, { kind: 'steer' }, t('Couldn’t steer the queued message. Try again.')) }, h(ArrowUpIcon)))))
         }),
@@ -216,6 +239,11 @@ export const QUEUE_CSS = `
 .bt-queue-preview{min-width:0;flex:auto;font-size:13px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-queue-edit{min-width:0;flex:auto;box-sizing:border-box;border:0;outline:none;resize:none;background:none;color:var(--bt-ink);font:inherit;font-size:13px;line-height:20px;max-height:120px;padding:4px 0}
 .bt-queue-actions{flex:none;display:flex;align-items:center;gap:10px}
+.bt-queue-draft{display:flex;flex-direction:column;gap:4px;padding:8px 12px;color:var(--bt-ink-2);font-size:13px}
+.bt-queue-draft .bt-queue-actions{flex-wrap:wrap}
+.bt-queue-draft button{min-height:30px;border:0;border-radius:var(--dsw-radius-sm,6px);padding:4px 8px;font:inherit;cursor:pointer;color:var(--bt-ink);background:var(--bt-hover)}
+.bt-queue-draft button:first-child{color:var(--bt-accent)}
+.bt-queue-draft button:disabled{opacity:.45;cursor:default}
 .bt-queue-status{flex:none;font-size:13px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-queue-action{width:28px;height:28px;border:0;border-radius:999px;background:none;color:var(--bt-ink-3);cursor:pointer;display:grid;place-items:center;padding:0}
 .bt-queue-action:hover:not(:disabled){background:var(--bt-hover);color:var(--bt-ink-2)}

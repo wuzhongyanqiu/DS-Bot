@@ -89,3 +89,64 @@ test('a user send still in flight shows as sending', () => {
   assert.equal(rows.length, 1)
   assert.ok(texts.includes('Sending…'))
 })
+
+// Re-render the same dock against a changing inbox, including an empty one.
+// Retain hook state so the real edit and send callbacks exercise both races.
+test('a claimed row retains the draft until an explicit follow-up or discard', async t => {
+  const states = []
+  let index
+  t.mock.method(react, 'useState', initial => {
+    const i = index++
+    if (!(i in states)) states[i] = initial
+    return [states[i], update => { states[i] = typeof update === 'function' ? update(states[i]) : update }]
+  })
+  const sends = []
+  const errors = []
+  let fail = true
+  const render = (rows, queueSessionId = 'one') => {
+    index = 0
+    const tree = QueueDock({
+      queueSessionId, useSession: selector => selector({ running: true, pendingSubmissions: [] }),
+      useProjection: () => ({ 'next-turn': rows }),
+      updateQueue: async () => ({ ok: false, error: { code: 'session/queue-item-not-found' } }),
+      actions: {
+        reportError: error => errors.push(error),
+        send: async (...args) => { if (fail) throw new Error('offline'); sends.push(args) },
+      },
+    })
+    const buttons = {}
+    let input
+    const visit = node => {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (!node?.props) return
+      if (typeof node.type === 'function') return visit(node.type(node.props))
+      if (node.type === 'button') buttons[node.props['aria-label'] ?? node.props.children[0]] = node.props
+      if (node.type === 'textarea') input = node.props
+      visit(node.props.children)
+    }
+    visit(tree)
+    return { buttons, input }
+  }
+  const rows = [row('u1', 'user', 'original')]
+  const edit = () => {
+    render(rows).buttons['Edit queued message'].onClick()
+    render(rows).input.onChange({ target: { value: 'revised' } })
+  }
+  edit()
+  assert.equal(render([]).input.value, 'revised')
+  assert.equal(render([], 'two').input, undefined)
+  assert.equal(sends.length, 0)
+  render([]).buttons['Discard draft'].onClick()
+  assert.equal(render([]).input, undefined)
+  edit()
+  await render(rows).buttons['Save queued message'].onClick()
+  assert.equal(render(rows).input.value, 'revised')
+  assert.equal(errors.length, 1)
+  await render([]).buttons['Send as follow-up'].onClick()
+  assert.equal(errors.length, 2)
+  assert.equal(render([]).input.value, 'revised')
+  fail = false
+  await render([]).buttons['Send as follow-up'].onClick()
+  assert.deepEqual(sends, [['one', 'revised']])
+  assert.equal(render([]).input, undefined)
+})
