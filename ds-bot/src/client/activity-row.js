@@ -1,5 +1,6 @@
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { call } from './api.js'
 import { BotMark, RoomAvatar } from './mark.js'
 import { Elapsed, Shimmer, PHRASES } from './cells.js'
 import { noteClientError } from './diagnostics.js'
@@ -114,6 +115,17 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   else if (runAt.current === 0) runAt.current = Date.now()
   const liveKey = useLive(state => JSON.stringify(state[sessionId] ?? {}))
   const steeredAt = useWork?.(work => work.steered?.[sessionId])
+  const received = useWork?.(work => work.receipts?.[sessionId])
+  const version = useWork?.(work => work.previews?.[sessionId])
+  const [preview, setPreview] = useState(null)
+  useEffect(() => {
+    if (!version) return
+    const controller = new AbortController()
+    void call('steer-preview', { sessionId }, controller.signal).then(text => {
+      if (!controller.signal.aborted) setPreview({ version, text })
+    }, () => {})
+    return () => controller.abort()
+  }, [sessionId, version])
   const pendingInput = useSession(snapshot => freshInputAt(snapshot?.pendingSubmissions, steeredAt))
   const bot = roster.byId[sessionId]
   const room = roster.roomsById[sessionId]
@@ -186,10 +198,13 @@ export function ActivityIndicator({ sessionId, useRoster, useSessionStatus, useL
   // Only rows that take the activity row's place grow out of it.
   useRowEntrances(() => leaving.current || Date.now() - endedAt.current < 300)
   const host = useRunningHost(running || moveAt !== 0)
+  if (host && running && version && version === preview?.version && preview.text) {
+    return createPortal(h('div', { className: 'bt-bubble', role: 'status', style: { whiteSpace: 'pre-wrap' } }, preview.text), host)
+  }
   if (!host || phase === null || !shown) return null
   return createPortal(h('div', { className: 'bt-typing', 'data-exiting': phase === 'out' ? '' : undefined, 'aria-hidden': true },
     bot ? h(BotMark, { bot, size: 28, state: markState.current, live: true, pokeable: true }) : h(RoomAvatar, { room, roster, size: 28 }),
     h('span', { className: 'bt-typing-text' },
-      h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, h(Shimmer, null, `${shown.text}…`)),
+      h('span', { key: `${shown.key}:${shown.at}`, className: 'bt-typing-label' }, received ? t('Codex received your message') : h(Shimmer, null, `${shown.text}…`)),
       h(Elapsed, { at: moveAt !== 0 ? moveAt : Math.max(turnAt ?? runAt.current, inputAt), className: 'bt-typing-time' }))), host)
 }

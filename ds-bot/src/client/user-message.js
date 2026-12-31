@@ -1,3 +1,4 @@
+import { ChatFile, CHAT_FILE_CSS } from './chat-files.js'
 import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import * as ui from '@deepseek-ai/dsh-client-ui-primitives'
 import { imPlatform } from '../shared/im-platforms.js'
@@ -59,9 +60,12 @@ function UserText({ text, bots, referenceLabels, skillNames, references, actions
     : h(Fragment, { key: index }, ui.projectUserText(part.text, referenceLabels, skillNames, 'skill', references))))
 }
 
-function Attachments({ attachments, renderMessageImages }) {
+function Attachments({ attachments, renderMessageImages, sessionId }) {
   const compact = attachments.length > 1
   return h('div', { className: 'bt-uattach' }, attachments.map((block, index) => {
+    if (sessionId && typeof window !== 'undefined' && block.attachment?.attachmentId && (noHover() || window.matchMedia?.('(max-width: 760px)').matches)) {
+      return h(ChatFile, { key: index, sessionId, attachmentId: block.attachment.attachmentId, name: block.attachment.name || (block.type === 'image' ? 'image.png' : t('Download')) })
+    }
     if (block.type === 'image') {
       return renderMessageImages ? h(Fragment, { key: index }, renderMessageImages({ images: [{ attachment: block.attachment }], align: 'end', compact })) : null
     }
@@ -115,7 +119,7 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   }
   return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined },
     h('div', { className: 'bt-ustack' },
-      attachments.length > 0 ? h(Attachments, { attachments, renderMessageImages }) : null,
+      attachments.length > 0 ? h(Attachments, { attachments, renderMessageImages, sessionId }) : null,
       text !== '' || rest.length > 0 ? h('div', { className: 'bt-ubody', title: clock(data.time), 'data-folded': folded || undefined, onClick: tapTools },
         control ? h('div', { className: 'bt-fold-body' }, body) : body,
         control,
@@ -125,7 +129,7 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
     text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text })))
 }
 
-export const USER_MESSAGE_CSS = `
+export const USER_MESSAGE_CSS = CHAT_FILE_CSS + `
 .bt-umsg{display:flex;flex-direction:row-reverse;align-items:center;justify-content:flex-start;gap:4px}
 .bt-ustack{min-width:0;max-width:calc(var(--bt-msg-w) * 100%);display:flex;flex-direction:column;align-items:flex-end;gap:8px}
 .bt-ubody{max-width:100%;box-sizing:border-box;background:var(--bt-user);color:var(--bt-user-ink);border-radius:18px;padding:7px 12px;font-size:var(--dsh-content-font-size,14px);line-height:calc(var(--dsh-content-font-size,14px) + 10px);white-space:pre-wrap;word-break:break-word;text-wrap:pretty;text-autospace:normal}

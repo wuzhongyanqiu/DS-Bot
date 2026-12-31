@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { splitRef } from '../text.js'
 import { output } from '../tools.js'
+import { isComputerTool } from '../computer/catalog.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
@@ -31,6 +32,29 @@ const SIGNED_IN_TTL_MS = 60_000
 const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
   : kind === 'codex' ? new CodexEngine(route, spec, { findExecutable })
     : new ClaudeEngine(route, spec, { findExecutable }))
+
+// Start with this step's actual schemas. A CLI cannot manufacture a tool by
+// naming it, or reuse a permission that was revoked after tools/list.
+export function bridgeTools(rt, { sessionId, provider, tools = [] }) {
+  const team = new Set(rt.teamTools.map(def => def.name))
+  if (provider !== 'local-codex-cli') return tools.filter(tool => team.has(tool.name) || tool.name === 'approve_agent_action')
+  const bot = rt.botOf(rt.selfOf(sessionId))
+  const agent = rt.ctx.get('agents')?.get(sessionId)
+  if (!agent || !bot || !rt.isBotSession(sessionId) || bot.isolation === true) return []
+  const current = new Set(rt.ctx.tools.schemas(agent).map(schema => schema.name))
+  const allowed = name => {
+    if (!current.has(name)) return false
+    if (team.has(name)) return true
+    if (isComputerTool(name) || name === 'computer_handoff') return rt.canUseComputer?.(agent) === true
+    const server = /^mcp__(.+?)__.+/.exec(name)?.[1]
+    if (!server) return false
+    const item = rt.state.capabilities?.items?.[server]
+    if (!item) return true // profile tool, already scoped by DSH
+    if (item.kind !== 'mcp' || (item.transport === 'stdio' && item.approved !== true)) return false
+    try { return rt.expandCapabilities(bot.capabilities).has(server) } catch { return false }
+  }
+  return tools.filter(tool => allowed(tool.name))
+}
 
 export function install(rt) {
   const { ctx, state } = rt
@@ -87,6 +111,7 @@ export function install(rt) {
     customAgents,
     findExecutable,
     spawnEngine,
+    privateChat: id => rt.chatOwners.has(id) && !rt.groupOwners.has(id),
     prioritizeUser: sessionId => rt.isMain(rt.chatOwners.get(sessionId)),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
     record: sessionId => store().sessions[sessionId],
@@ -102,7 +127,7 @@ export function install(rt) {
     cwdFor: async (sessionId) => {
       try {
         const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
+        return rt.sessionFolder?.(agent.session) ?? agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }
@@ -113,11 +138,7 @@ export function install(rt) {
       if (typeof attachments?.readImage !== 'function') return undefined
       return attachments.readImage(attachment, signal)
     },
-    toolsFor: (options) => {
-      // Only DS Bot's own team tools cross the bridge; the CLI keeps its own.
-      const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action'])
-      return (options.tools ?? []).filter(tool => names.has(tool.name))
-    },
+    toolsFor: options => bridgeTools(rt, options),
   })
 
   let registration
@@ -268,6 +289,13 @@ export function install(rt) {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
     engineNameOf: ref => (isLocalAgentRef(ref) ? adapter.providerInfo(splitRef(ref).provider).name : `the model ${ref}`),
+    steerReceipts: () => Object.fromEntries([...adapter.live].filter(([, l]) => l.receivedAt && l.state === 'suspended').map(([id, l]) => [id, l.receivedAt])),
+    wakeCodexStep: id => adapter.wakeCodexStep(id) || engineOfBot(rt.botOf(rt.selfOf(id))) === 'local-codex-cli',
+    codexProgress: id => {
+      const live = adapter.live.get(id)
+      if (live?.spec.kind === 'codex' && !live.dead && live.state !== 'idle') return live.engine.progress?.(live.engineSession)
+    },
+    endCodexStep: id => adapter.endCodexStep(id),
     closeLocalAgentSession: (sessionId, reason) => adapter.closeSession(sessionId, reason),
     localAgentBadge: (ref) => {
       const provider = splitRef(ref)?.provider

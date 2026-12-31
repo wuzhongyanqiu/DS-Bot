@@ -383,6 +383,15 @@ export function install(rt) {
         continue
       }
       try {
+        if (job.prepared) {
+          const content = await job.prepared
+          if (!content || !job.valid()) {
+            queue.jobs.shift()
+            continue
+          }
+          Object.assign(job, content)
+          delete job.prepared
+        }
         if (job.attachment) {
           const file = await job.attachment()
           if (job.valid()) await runner.handle[file.image ? 'sendImage' : 'sendFile']({ ...job.chat, valid: job.valid }, file)
@@ -505,8 +514,18 @@ export function install(rt) {
     return undefined
   }
 
-  const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey })
+  const soleDirect = (conn, key, botId) => {
+    if (!paired(conn, key) || conn.chats?.[key]?.kind !== 'direct') return false
+    const recipients = Object.values(connections())
+      .filter(other => other.enabled !== false && other.platform === 'wecom')
+      .flatMap(other => listeners(other, { botId }).filter(({ chat, chatKey }) => chat.kind === 'direct' && paired(other, chatKey))
+        .map(({ chatKey }) => ({ id: other.id, chatKey })))
+    return recipients.length === 1 && recipients[0].id === conn.id && recipients[0].chatKey === key
+  }
+  const reviews = createReviews(rt, { connection: id => connections()[id], resolveTarget, paired, enqueue, language: langKey, soleDirect })
   rt.reviewRequest = reviews.request
+  rt.publishCodexReply = reviews.publishAsync
+  rt.codexSteerResult = reviews.steerResult
 
   const onMessage = (conn) => async (msg) => {
     const body = visibleText(msg.text)
@@ -544,13 +563,18 @@ export function install(rt) {
       await sendText(conn, msg.chat, name === undefined ? text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound') : text('greeting', { name }))
       return
     }
-    if (/^\/stop(?:@\S+)?\s*$/.test(body)) {
+    const privateWeCom = conn.platform === 'wecom' && msg.chat.kind === 'direct' && target?.botId !== undefined
+    if ((!hasMedia || !privateWeCom) && (/^\/stop(?:@\S+)?\s*$/.test(body)
+      || (privateWeCom && /^(?:停止|停下|停止当前任务|停止当前回合|停止执行)[。！!]*$/.test(body)))) {
       if (target === undefined) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
       }
       const stopped = target.botId !== undefined ? await rt.stopChat(target.botId) : await rt.stopRoomWork(target.roomId)
-      await sendText(conn, msg.chat, text(stopped ? 'stopped' : 'idle'))
+      const requested = langKey().startsWith('zh')
+        ? '已请求停止当前回合。已启动的工具可能仍在运行。'
+        : 'Stop requested for this turn. Tools already started may still be running.'
+      await sendText(conn, msg.chat, privateWeCom && stopped ? requested : text(stopped ? 'stopped' : 'idle'))
       return
     }
     if (NUMBERS.test(body)) {
@@ -601,6 +625,10 @@ export function install(rt) {
     if (!paired(conn, action.sender.id)) return
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
+    if (conn.platform === 'wecom' && data.startsWith('f:')) {
+      if (chat.kind === 'direct' && !reviews.pick(conn, action)) await sendCardReply(conn, chat, text('stale'))
+      return
+    }
     // Button data is `<kind>:<id>:<choice>`; the id is everything between the
     // first and the last colon, so an id with a colon in it still parses.
     const cut = data.lastIndexOf(':')
@@ -1107,7 +1135,7 @@ export function install(rt) {
   // ----------------------------------------------------------------- outbound
   ctx.on('session/event', (session, event) => {
     queries.event(session, event)
-    reviews.event(session, event)
+    const posted = reviews.event(session, event)
     const botId = rt.chatOwners.get(session.id)
     if (botId === undefined) {
       imVia.delete(session.id)
@@ -1117,13 +1145,19 @@ export function install(rt) {
     if (typeof rpcId === 'string' && rpcId.startsWith('im:') && Number.isInteger(event.seq)) {
       imVia.set(session.id, { ...imVia.get(session.id), [event.seq]: rpcId.split(':')[1] })
     }
+    let index = 0
     for (const item of rt.displayItems(session.id, [event])) {
       if (item.kind !== 'bot' && item.kind !== 'view') continue
+      if (item.kind === 'bot' && posted?.[index++] === item.text) continue
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
-      if (reviews.answer(session.id, body)) continue
+      if (reviews.answer(session.id, body, item.seq)) continue
       for (const conn of Object.values(connections())) {
         if (!runners.has(conn.id)) continue
-        for (const { chatKey, chat } of listeners(conn, { botId })) sendTo(conn, chatKey, { key: chatKey, kind: chat.kind, title: chat.title }, body)
+        for (const { chatKey, chat } of listeners(conn, { botId })) {
+          const destination = { key: chatKey, kind: chat.kind, title: chat.title }
+          if (item.kind === 'bot' && reviews.mirror(conn, destination, botId, session.id, body, item.seq)) continue
+          sendTo(conn, chatKey, destination, body)
+        }
       }
     }
   })

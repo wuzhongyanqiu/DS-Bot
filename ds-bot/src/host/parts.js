@@ -14,6 +14,7 @@
 // The next part opens with the handoff package: the note, the latest messages word for
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
+import { chatRefs, fileRefs } from './chat-files.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { openTurnAt } from './btw.js'
@@ -1562,8 +1563,16 @@ export function install(rt) {
         if (hidden.has(event.data?.turn)) continue
         // One entry per text block: the chat shows each block in a bubble of its own.
         const content = Array.isArray(event.data?.message?.content) ? event.data.message.content : []
-        for (const block of content) {
-          if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') stamp(event, { kind: 'bot', text: block.text, time: event.time })
+        const { files } = fileRefs(content, partId)
+        const imageRefs = content.filter(b => b?.type === 'image' && b.attachment?.attachmentId)
+          .map(({ attachment: a }) => ({ attachmentId: a.attachmentId, mime: a.mediaType, name: a.name }))
+        const answers = content.filter(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+        if (!answers.length && (files || imageRefs.length)) answers.push({ text: '' })
+        for (const block of answers) {
+          const item = { kind: 'bot', text: block.text, time: event.time }
+          if (block === answers[0] && files) item.files = files
+          if (block === answers[0] && imageRefs.length) item.imageRefs = imageRefs
+          stamp(event, item)
         }
         continue
       }
@@ -1622,7 +1631,7 @@ export function install(rt) {
           .map(block => ({ attachmentId: block.attachment.attachmentId, mime: block.attachment.mediaType ?? block.attachment.mime ?? block.attachment.mimeType, name: block.attachment.name }))
         const images = content.filter(block => block?.type === 'image').length
         const via = viaOf(source)
-        stamp(event, { kind: 'user', text: textOf(content), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(via ? { via } : {}), time: event.time })
+        stamp(event, { kind: 'user', text: textOf(content), ...fileRefs(content, partId), ...(images > 0 ? { images } : {}), ...(imageRefs.length > 0 ? { imageRefs } : {}), ...(via ? { via } : {}), time: event.time })
       } else if (source?.kind === REPLY_KIND) {
         const text = textOf(event.data.content)
         const reply = readReply(text)
@@ -1684,6 +1693,7 @@ export function install(rt) {
       }
     }
     const items = displayItems(part.sessionId, events, agent?.session, seedTurn)
+    for (const item of items) chatRefs(item, part.sessionId)
     const more = page.hasMore && events.length > 0
     // The line above a part's first message marks where it began.
     if (!more && index > 0) items.unshift({ kind: 'divider', time: part.startedAt })

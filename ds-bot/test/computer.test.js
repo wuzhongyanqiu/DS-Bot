@@ -1322,3 +1322,28 @@ test('cua-driver keeps a numeric element token', async (t) => {
   await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' })
   assert.equal(await pending, 'allowed')
 })
+
+test('Desktop provider sharing requires both the scoped tool and the current access service', { skip: process.platform !== 'darwin' }, async t => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const services = {
+    loader: { import: async name => ({ name }) }, agents: { list: () => [] },
+    computerUse: { providerName: 'dsh-cua' }, cuaAccess: { systemStatus() {}, applications() {} },
+  }
+  ctx.get = name => services[name]
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('provider-retry', {})
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
+  assert.deepEqual(rt.computerStatus(), { state: 'ready', name: 'dsh-cua', shared: true })
+  const call = gateOf(ctx)
+  const observe = () => call('w1', 'cua', { method: 'getCapabilities', params: {} })
+  ctx.tools.schemas = () => []
+  assert.equal((await observe()).kind, 'deny')
+  ctx.tools.schemas = () => [{ name: 'cua' }]
+  assert.equal(await observe(), 'allowed')
+  assert.equal((await call('w1', 'cua', { method: 'click', params: {} })).kind, 'deny')
+  services.cuaAccess = undefined
+  assert.equal((await observe()).kind, 'deny')
+  assert.equal(await call('plain', 'cua', { method: 'click', params: {} }), 'allowed')
+})

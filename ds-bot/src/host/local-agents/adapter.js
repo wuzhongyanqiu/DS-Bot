@@ -7,12 +7,14 @@ import { createHash } from 'node:crypto'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import { textOf, visibleText } from '../text.js'
 import { STEER_CUT } from '../constants.js'
+import { isComputerTool } from '../computer/catalog.js'
 import { engineOf, cliMode } from './engines.js'
 import { streamGroupQueries } from './group-query.js'
 import { LoopbackMcp } from './mcp.js'
 import { blocksText, compactBlocks, hasLiveImage, hydrateImageBlock, materializeMessageBlocks } from './images.js'
 
 export const DEFAULT_CONTEXT_WINDOW = 200_000
+const FOLLOW_UP = 'Private follow-up. Answer the user now with send_message_to_user_async if available, then continue the original task unless the user changes or cancels it. Do not repeat that reply at the end.\n\n'
 // The replay window when a CLI session is new or its resume failed.
 const REPLAY_MESSAGES = 12
 const REPLAY_BYTES = 24 * 1024
@@ -165,7 +167,15 @@ export class LocalAgentAdapter extends LlmAdapter {
     let live = this.live.get(sessionId)
     const route = options.provider
     const saved = this.deps.record(sessionId)
-    const record = saved?.route === undefined || saved.route === route ? saved : undefined
+    let record = saved?.route === undefined || saved.route === route ? saved : undefined
+    // Resume only in the folder and sandbox that own the conversation. A
+    // loaded app-server thread can ignore replacement settings on resume.
+    const codex = route === 'local-codex-cli'
+    const cwd = codex && (!live || live.state === 'idle') ? await this.deps.cwdFor(sessionId) : undefined
+    const preset = codex ? this.deps.presetFor(sessionId) : undefined
+    const changed = value => (cwd !== undefined && value?.cwd !== undefined && value.cwd !== cwd)
+      || (preset !== undefined && value?.preset !== undefined && value.preset !== preset)
+    if (changed(record)) record = undefined
     // agy binds team tools to the process. Private and group chats need
     // independent workers even when both belong to the same Bot.
     const engineKey = route === 'local-agy-cli' ? JSON.stringify([route, sessionId]) : route
@@ -183,7 +193,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
       // A CLI takes its model when its session opens. Another model reopens the same
       // CLI session as soon as no turn runs in it.
-      if (live.state !== 'idle' || (live.model === options.model && live.engineKey === engineKey)) return live
+      if (live.state !== 'idle' || (!changed(live) && live.model === options.model && live.engineKey === engineKey)) return live
+      if (changed(live)) record = undefined
       await this.closeLive(live, { idle: true })
     } else if (live !== undefined) await this.closeLive(live)
     const spec = engineOf(route, this.deps.customAgents())
@@ -201,6 +212,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       waiters: [],
       pending: new Map(),   // dshCallId -> {name, mcpCallId?, reply?}
       started: false,
+      steered: new Set(),
       // 'idle': no CLI turn. 'running': a prompt is in flight. 'suspended': the
       // turn waits on a bridged tool call or a permission answer.
       state: 'idle',
@@ -208,7 +220,8 @@ export class LocalAgentAdapter extends LlmAdapter {
       // the drain sends the next one when the turn ends.
       queue: [],
       idle: undefined,
-      cwd: record?.cwd,
+      cwd: cwd ?? record?.cwd,
+      preset,
       model: options.model,
     }
     live.armIdle = () => {
@@ -220,6 +233,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     live.push = (event) => {
       live.armIdle()
+      if (event.type === 'text' && live.state === 'suspended' && live.steered.size) {
+        this.deps.rt?.showSteer?.(sessionId, event.text)
+      }
       const waiter = live.waiters.shift()
       if (waiter !== undefined) waiter(event)
       else live.events.push(event)
@@ -253,6 +269,14 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // The turn under way ends: the CLI stops, and a call it waits on gets an answer.
   stopTurn(live, reason) {
+    live.steered?.clear()
+    live.steering = undefined
+    if (live.spec?.kind === 'codex') {
+      // An aborted drain can leave an unresolved next() or buffered output.
+      // Neither belongs to the next prompt on this same CLI thread.
+      live.events.length = 0
+      live.waiters.length = 0
+    }
     live.state = 'idle'
     live.armIdle?.()
     live.queue.length = 0
@@ -340,6 +364,9 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const live = await this.liveFor(options)
 
+    if (live.state === 'suspended') live.state = 'running'
+    live.receivedAt = undefined
+
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
     const messages = options.messages ?? []
@@ -349,14 +376,19 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     // Results of the calls the last step emitted answer the suspended CLI calls.
     // A user message never resolves an approve_agent_action pending: only that
-    // tool's own result may. User text may answer a pending bridged MCP call
+    // tool's own result may. Outside private Codex user text may answer an MCP call
     // whose DSH tool concluded the turn (a question-type card).
     for (const message of delta) {
       if (message.role !== 'tool') continue
       const pending = live.pending.get(message.toolCallId)
       if (pending === undefined) continue
       live.pending.delete(message.toolCallId)
-      pending.resolve({ text: textOf(message.content) || (message.isError ? 'the call failed' : ''), isError: message.isError === true })
+      // A computer observation can include a screenshot. Forward only the
+      // image blocks the guarded DSH tool actually returned, never local paths.
+      const images = live.spec.kind === 'codex' && !message.isError && (isComputerTool(pending.name) || pending.name.startsWith('mcp__'))
+        ? (await materializeMessageBlocks(message.content, this.deps.readImage, { signal: options.signal })).filter(block => block.type === 'image')
+        : []
+      pending.resolve({ text: textOf(message.content) || (message.isError ? 'the call failed' : ''), isError: message.isError === true, images })
     }
     // The loop's runtime-context, time-context and snapshot user messages are
     // passive context, not input: they fold into the next real prompt or steer,
@@ -371,10 +403,12 @@ export class LocalAgentAdapter extends LlmAdapter {
       .filter(isContextOnly)
       .map(message => textOf(message.content)).filter(text => visibleText(text) !== '').join('\n')
     const hasMessageInput = message => visibleText(textOf(message.content)) !== '' || hasLiveImage(message.content)
-    const users = delta.filter(message => message.role === 'user' && !isContextOnly(message) && hasMessageInput(message))
-    // The first open bridged call that is not an approval may take the user's
-    // next message as its answer; the rest of the input is new.
-    const openCall = [...live.pending.entries()].find(([, entry]) => entry.name !== APPROVE_TOOL)
+    const users = delta.filter(message => message.role === 'user' && !isContextOnly(message)
+      && !live.steered.delete(message.id) && hasMessageInput(message))
+    // A private Codex steer cannot be a tool answer. Preserve the legacy card protocol elsewhere.
+    const privateCodex = live.spec.kind === 'codex' && this.deps.privateChat?.(sessionId)
+    const openCall = [...live.pending.entries()].find(([, entry]) =>
+      !privateCodex && entry.name !== APPROVE_TOOL)
     const remaining = []
     let answered = openCall === undefined
     for (const message of users) {
@@ -412,6 +446,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         resumeId: live.cliSessionId,
         mode,
         preset,
+        privateChat: this.deps.privateChat?.(sessionId) === true,
         model: options.model,
         // Codex carries the team instructions as developer config on a new
         // thread; Claude gets them appended at spawn; ACP reads them in the
@@ -453,7 +488,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
       })()
       if (live.spec.kind !== 'acp' && instructions !== undefined) live.promptHash = promptHash
-      this.deps.saveRecord(sessionId, { route: live.route, cliSessionId: live.cliSessionId, cwd, handedId: live.handed, promptHash: live.promptHash ?? promptHash, model: options.model })
+      this.deps.saveRecord(sessionId, { route: live.route, cliSessionId: live.cliSessionId, cwd, ...(live.preset ? { preset: live.preset } : {}), handedId: live.handed, promptHash: live.promptHash ?? promptHash, model: options.model })
       // Claude reports its session id with `system/init`, after start() resolved:
       // the record above has no id yet, so persist it when it lands or the next
       // host has nothing to resume and the conversation starts over.
@@ -525,7 +560,12 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     if (promptBlocks.length > 0) {
       const userPriority = this.deps.prioritizeUser?.(sessionId) && remaining.some(message => message.source?.kind === 'user')
-      this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, userPriority)
+      if (live.spec.kind === 'codex' && live.state !== 'idle' && this.deps.privateChat?.(sessionId)
+        && remaining.some(message => message.source?.kind === 'user')) {
+        promptBlocks.unshift({ type: 'text', text: FOLLOW_UP })
+      }
+      this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, userPriority,
+        privateCodex ? remaining.map(m => m.source?.rpcId).filter(Boolean) : [])
       if (sentInstructions) live.promptHash = promptHash
       // ACP only counts instructions once they reach the agent with a prompt.
       if (live.spec.kind === 'acp' && (freshCli || sentInstructions)) live.promptHash = promptHash
@@ -550,7 +590,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     if (last !== undefined) {
       live.handedBefore = live.handed
       live.handed = last.id
-      this.deps.saveRecord(sessionId, { route: live.route, cliSessionId: live.cliSessionId, cwd, handedId: live.handed, promptHash: live.promptHash ?? promptHash, model: options.model })
+      this.deps.saveRecord(sessionId, { route: live.route, cliSessionId: live.cliSessionId, cwd, ...(live.preset ? { preset: live.preset } : {}), handedId: live.handed, promptHash: live.promptHash ?? promptHash, model: options.model })
     }
 
     try {
@@ -570,16 +610,87 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
+  wakeCodexStep(id) {
+    const live = this.live.get(id)
+    if (live?.spec.kind !== 'codex' || live.dead) return false
+    if (live.state === 'suspended') this.steerDuringCall(live)
+    else live.wakeSteer?.()
+    return true
+  }
+
+  // During execute the loop cannot request another stream until the tool
+  // returns. Send plain text now, leaving the inbox and call/result pairing
+  // to DSH. Suppress only the corresponding ids on their normal history pass.
+  steerDuringCall(live) {
+    const { rt } = this.deps
+    if (!this.deps.privateChat?.(live.sessionId) || !live.pending.size) return
+    const blocks = []
+    const ids = []
+    const rpcIds = []
+    for (const message of rt.privateSteers?.(live.sessionId) ?? []) {
+      if (live.steered.has(message.id)) continue
+      if (!message.id || !message.content?.every(block => block.type === 'text')) break
+      const text = textOf(message.content)
+      if (!visibleText(text)) break
+      ids.push(message.id)
+      if (message.source?.rpcId) rpcIds.push(message.source.rpcId)
+      blocks.push({ type: 'text', text: rt.redactSecrets?.(text) ?? text })
+    }
+    if (!ids.length) return
+    for (const id of ids) live.steered.add(id)
+    this.steerCodex(live, [{ type: 'text', text: FOLLOW_UP }, ...blocks], undefined, undefined, rpcIds)
+  }
+
+  endCodexStep(id) {
+    const live = this.live.get(id)
+    if (live?.spec.kind === 'codex' && !live.dead && live.state !== 'idle') this.stopTurn(live, 'the turn was stopped')
+  }
+
+  // Keep input ordered even when turn/completed beats the steer response.
+  // A rejected steer belongs to the next prompt; it cannot fail the active job.
+  steerCodex(live, blocks, signal, effort, rpcIds = []) {
+    const session = live.engineSession
+    const generation = live.pumpToken
+    const active = () => live.pumpToken === generation && !live.dead && !signal?.aborted && live.engineSession === session && live.state !== 'idle'
+    const steer = async () => {
+      if (!active()) return
+      if (live.queue.length === 0) {
+        try {
+          await live.engine.steer(session, blocks, { signal })
+        } catch (error) {
+          if (!active()) return
+          if (error?.deliveryUnknown) {
+            live.push({ type: 'activity', own: true, text: '▸ Codex input delivery is uncertain. No automatic retry.' })
+            for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, false)
+            return
+          }
+          live.push({ type: 'activity', own: true, text: '▸ Codex could not steer this turn. Follow-up queued.' })
+          live.queue.push({ blocks, effort })
+          return
+        }
+        if (active() && live.steered.size && live.state === 'suspended') live.receivedAt = Date.now()
+        if (active()) for (const rpcId of rpcIds) this.deps.rt?.codexSteerResult?.(live.sessionId, rpcId, true)
+        return
+      }
+      live.queue.push({ blocks, effort })
+    }
+    live.steering = (live.steering ?? Promise.resolve()).then(steer)
+  }
+
   // Input for the CLI: a fresh prompt while it is idle; while a turn runs or
   // waits on a bridged call, steering for Codex and Claude, or a queued prompt
   // for ACP (it speaks one prompt at a time; the drain sends it when the turn
   // ends, inside the same stream). The prompt request itself stays open for
   // the whole turn (ACP session/prompt ends when the agent's turn does), so it
   // is sent but not awaited; a send failure lands in the queue as an error.
-  sendInput(live, input, signal, effort, userPriority = false) {
+  sendInput(live, input, signal, effort, userPriority = false, rpcIds) {
     const blocks = Array.isArray(input) ? input : [{ type: 'text', text: String(input ?? '') }]
     const text = typeof input === 'string' ? input : blocksText(blocks)
     if (live.state !== 'idle') {
+      if (live.spec.kind === 'codex') {
+        this.steerCodex(live, blocks, signal, effort, rpcIds)
+        return
+      }
       if (live.spec.kind === 'acp') {
         const queued = { text, blocks, effort, userPriority }
         const background = userPriority ? live.queue.findIndex(entry => !entry.userPriority) : -1
@@ -606,9 +717,19 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // Consume the CLI's events until the turn ends or a bridged call suspends it.
   async *drain(live, options) {
+    if (live.spec?.kind === 'codex' && this.deps.privateChat?.(live.sessionId)) {
+      let waking = false
+      live.wakeSteer = () => {
+        if (waking || !this.deps.rt?.hasPrivateSteer?.(live.sessionId)) return
+        waking = true
+        live.push({ type: 'steer', reset: () => { waking = false } })
+      }
+      live.wakeSteer()
+    }
     let index = 0
     let textBuf = ''
     let textIndex = -1
+    let answerIndex = 0
     let thinkBuf = ''
     let thinkIndex = -1
     // Open text and reasoning stay open in parallel; each closes when it has to.
@@ -645,7 +766,17 @@ export class LocalAgentAdapter extends LlmAdapter {
         return
       }
       switch (event.type) {
+        case 'steer':
+          event.reset()
+          if (!this.deps.rt?.hasPrivateSteer?.(live.sessionId)) break
+          // Yield just the adapter step. DSH now commits the pending messages
+          // in order, with their original ids and attachment/approval handling.
+          yield* closeBlocks()
+          yield { type: 'finish', reason: { kind: 'stop' } }
+          return
         case 'text': {
+          // Codex emits complete messages, including separate async replies.
+          if (live.spec?.kind === 'codex' && textIndex !== -1) yield* closeBlocks()
           if (this.deps.rt?.groupOwners?.has(live.sessionId)) this.deps.rt.touchRoomTurn?.(live.sessionId)
           if (textIndex === -1) {
             if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
@@ -654,6 +785,12 @@ export class LocalAgentAdapter extends LlmAdapter {
           }
           textBuf += event.text
           yield { type: 'text-delta', index: textIndex, text: event.text }
+          if (live.spec?.kind === 'codex' && event.text.trim()) {
+            if (event.delivery === 'async' && !live.dead && !options.signal?.aborted) {
+              this.deps.rt?.publishCodexReply?.(live.sessionId, answerIndex, event.text)
+            }
+            answerIndex++
+          }
           break
         }
         case 'thought':
@@ -682,6 +819,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         case 'call': {
           yield* closeBlocks()
           live.state = 'suspended'
+          if (live.spec.kind === 'codex') this.steerDuringCall(live)
           // A team tool the CLI invoked over the loopback MCP server.
           for (const chunk of emitCalls([{ name: event.name, args: event.args, dshCallId: event.dshCallId }])) yield chunk
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
@@ -690,18 +828,28 @@ export class LocalAgentAdapter extends LlmAdapter {
         case 'permission': {
           // The preset answers what it already decides, also on an agent with no
           // matching mode of its own: full access allows, read-only refuses a change.
-          const answer = presetAnswer(this.deps.presetFor(live.sessionId), event)
+          const answer = event.explicit ? undefined : presetAnswer(this.deps.presetFor(live.sessionId), event)
           if (answer !== undefined) { event.reply(answer); break }
           yield* closeBlocks()
           live.state = 'suspended'
           // The CLI's own permission prompt, bridged as an approval tool call.
           const call = { name: APPROVE_TOOL, args: { action: event.action, ...(event.detail ? { detail: event.detail } : {}) }, dshCallId: event.id }
           live.pending.set(event.id, { name: APPROVE_TOOL, resolve: (result) => event.reply(pickAllowOption(event.options, result)) })
+          if (live.spec.kind === 'codex') this.steerDuringCall(live)
           for (const chunk of emitCalls([call])) yield chunk
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
           return
         }
         case 'done': {
+          if (live.steering) {
+            await live.steering
+            live.steering = undefined
+            if (options.signal?.aborted || live.dead) {
+              if (!live.dead) this.stopTurn(live, 'the turn was stopped')
+              yield abortedTurn()
+              return
+            }
+          }
           yield* closeBlocks()
           if (event.usage !== undefined) yield { type: 'usage', usage: event.usage }
           live.state = 'idle'
@@ -727,6 +875,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       }
     }
     } finally {
+      live.wakeSteer = undefined
       options.signal?.removeEventListener('abort', onAbort)
     }
   }

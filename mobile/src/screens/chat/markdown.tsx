@@ -1,5 +1,5 @@
 import { Linking, Platform, Pressable, ScrollView, Text, View } from 'react-native'
-import { useRef, useState } from 'react'
+import { createContext, useContext, useRef, useState } from 'react'
 import Svg, { Defs, LinearGradient, Rect, Stop } from 'react-native-svg'
 import { lexer, type Token, type Tokens } from 'marked'
 import { MONO, radius, type Palette } from '../../ui/tokens.ts'
@@ -204,7 +204,17 @@ function Inlines({ tokens, p, color, fs = 16 }: { tokens: Token[]; p: Palette; c
   )
 }
 
+export const ChatLinks = createContext<Map<string, () => void>>(new Map())
+
 function Inline({ token, p, color, fs }: { token: Token; p: Palette; color: string; fs: number }): React.ReactNode {
+  const local = useContext(ChatLinks)
+  if (token.type === 'link' || token.type === 'image') {
+    const ref = token as Tokens.Link | Tokens.Image
+    let path = ref.href.replace(/^file:\/\/(?:localhost)?(?=\/)/i, '').replace(/#L[1-9]\d*(?:-L[1-9]\d*)?$/, '')
+    try { path = decodeURIComponent(path) } catch { path = '' }
+    const open = local.get(path)
+    if (open) return <Text accessibilityRole="link" style={{ color: p.accent, textDecorationLine: 'underline' }} onPress={open}>{ref.text}</Text>
+  }
   switch (token.type) {
     case 'strong':
       return <Text style={{ fontWeight: '600' }}><Inlines tokens={(token as Tokens.Strong).tokens ?? []} p={p} color={color} fs={fs} /></Text>

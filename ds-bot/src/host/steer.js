@@ -1,9 +1,11 @@
 // In a Bot's private chat a user steer must reach the Bot at once, not at the
-// next DSH step boundary. Two mechanisms:
+// next slow step boundary. Codex can yield the DSH step while keeping its
+// own turn and all its work running. For other agents:
 //  - a foreground shell call detaches into the jobs registry on a steer and
 //    returns DSH's promoted result, so the step ends while the command runs on;
 //  - a running model call is cancelled (hook reason) and the steer is moved to
 //    the front of next-turn, so a fresh turn claims it at once.
+import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import { boundContextSummary, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { STEER_CUT } from './constants.js'
@@ -36,6 +38,34 @@ export function install(rt) {
     && (event.data.inserted ?? []).some(message => message?.source?.kind === 'user')
   const wake = (set, value) => { const waiters = [...set]; set.clear(); for (const fn of waiters) fn(value) }
 
+  // Recheck at consumption, not just at notification: the user can withdraw
+  // the input or the loop can already have claimed it by the time drain wakes.
+  rt.hasPrivateSteer = (id) => privateOf(id) && rt.readOnly?.() === undefined
+    && ![...(rt.switchJobs?.() ?? [])].some(job => job?.botId === rt.chatOwners.get(id) && job.roomId === undefined)
+    && (liveAgent(id)?.inbox?.nextStep ?? []).some(message => message?.source?.kind === 'user')
+
+  rt.privateSteers = id => rt.hasPrivateSteer(id)
+    ? liveAgent(id).inbox.nextStep.filter(message => message.source?.kind === 'user') : []
+
+  // An engine may answer while the DSH loop is executing a tool. The
+  // preview ends as soon as the normal, persisted stream takes over. Keep
+  // the content out of the global work summary and out of hidden turns.
+  const previews = new Map()
+  rt.steerPreviews = () => Object.fromEntries([...previews].map(([id, p]) => [id, p.attemptId + ':' + p.text.length]))
+  rt.steerPreview = id => previews.get(id)?.text
+  rt.showSteer = (id, text) => {
+    const turn = rt.live.get(id)?.turn
+    if (!privateOf(id) || turn === undefined || (rt.state?.exchangeTurns?.[id] ?? []).includes(turn)) return
+    const botId = rt.chatOwners.get(id)
+    const view = previews.get(id) ?? { attemptId: randomUUID(), text: '' }
+    const address = { sessionId: id, botId, attemptId: view.attemptId }
+    if (!previews.has(id)) rt.publishFeed?.('stream', { ...address, phase: 'start' })
+    const delta = (view.text ? '\n\n' : '') + (rt.redactSecrets?.(text) ?? text)
+    view.text += delta
+    previews.set(id, view)
+    rt.publishFeed?.('stream', { ...address, text: delta })
+  }
+
   // A user steer into a private chat must cut a running model call. The check runs
   // off the event that queued it, never inside the append that emitted the event.
   const maybeCut = (id) => {
@@ -43,6 +73,9 @@ export function install(rt) {
     const agent = liveAgent(id)
     if (!privateOf(id) || rt.readOnly?.() !== undefined || entry === undefined || agent === undefined) return
     if ([...(rt.switchJobs?.() ?? [])].some(job => job?.botId === rt.chatOwners.get(id) && job.roomId === undefined)) return
+    // Never interrupt a Codex turn to steer it, including during startup or
+    // while a team call is settling. The inbox remains the sole input owner.
+    if (rt.wakeCodexStep?.(id)) return
     const track = stateOf(id)
     if (track.phase !== 'model' || track.cutting) return
     if (entry.turn === undefined || (entry.calls?.size ?? 0) > 0 || agent.status !== 'running') return
@@ -228,10 +261,32 @@ export function install(rt) {
     return disposers
   }
 
+  // The model stream has already closed during a bridged tool. Listen to
+  // the loop's own cancel signal so Stop need not wait for tool/result.
+  ctx.on('agent/pre-step', ({ agent, signal }, next) => {
+    const id = agent.id
+    if (signal && privateOf(id)) {
+      const track = stateOf(id)
+      if (!track.detachStop) {
+        const stop = () => {
+          if (signal.reason?.kind === 'user' && track.phase === 'tools') rt.endCodexStep?.(id)
+        }
+        signal.addEventListener('abort', stop, { once: true })
+        track.detachStop = () => signal.removeEventListener('abort', stop)
+      }
+    }
+    return next()
+  })
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined || !privateOf(id)) return
     const track = stateOf(id)
+    if (previews.has(id) && ['step/start', 'turn/end', 'turn/start'].includes(event.type)) {
+      const { attemptId } = previews.get(id)
+      previews.delete(id)
+      rt.publishFeed?.('stream', { sessionId: id, botId: rt.chatOwners.get(id), attemptId, phase: 'end' })
+    }
     switch (event.type) {
       case 'step/start': {
         track.phase = 'model'
@@ -245,6 +300,9 @@ export function install(rt) {
       case 'step/end':
       case 'turn/start':
       case 'turn/end':
+        track.detachStop?.()
+        track.detachStop = undefined
+        if (event.type === 'turn/end' && event.data?.reason?.kind !== 'completed') rt.endCodexStep?.(id)
         track.phase = 'boundary'
         track.cutting = false
         break

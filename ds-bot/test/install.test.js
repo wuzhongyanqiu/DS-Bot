@@ -49,6 +49,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on subagent/start',
     'on subagent/end',
     'on tools/result',
+    'on agent/pre-step',
     'on session/event',
     'effect ds-bot: lost hand-offs',
     'on tools/execute',

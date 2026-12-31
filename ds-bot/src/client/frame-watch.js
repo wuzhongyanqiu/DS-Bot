@@ -3,8 +3,19 @@
 // margins (our own column on the left, the Bot panel on the right).
 import { installStyles } from './styles.js'
 
-export const sidebarTrackWidth = () =>
-  typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')?.getBoundingClientRect().width ?? null
+// The paired DSH Mobile layout replaces the desktop frame with a drawer
+// and a conversation pane. The drawer never occupies a grid track.
+const mobilePane = '.dshm-shell [data-pane="conversation"]'
+const mobileFrame = () => !!document.querySelector(mobilePane)
+
+export const sidebarTrackWidth = () => {
+  const column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')
+  if (!column) return null
+  // On a phone the shell slides its drawer offscreen. Its bounding box
+  // still has the full drawer width, but reserves no room in the flex row.
+  const position = typeof getComputedStyle === 'function' && getComputedStyle(column).position
+  return position === 'absolute' || position === 'fixed' ? 0 : column.getBoundingClientRect().width
+}
 
 // The shell frame marks itself [data-sidebar-collapsed]; null when no frame is found.
 export const dshCollapsed = () => {
@@ -16,7 +27,7 @@ export const dshCollapsed = () => {
 // The track the collapsed shell sidebar keeps: nothing under a frameless window
 // (Windows title bar, macOS desktop), its icon rail elsewhere.
 export const collapsedTrackWidth = () =>
-  document.documentElement.hasAttribute('data-windows-titlebar') || document.documentElement.dataset.platform === 'darwin' ? 0 : 56
+  mobileFrame() || document.documentElement.hasAttribute('data-windows-titlebar') || document.documentElement.dataset.platform === 'darwin' ? 0 : 56
 
 // The conversation column's margins live in one rule of our own, matched on the
 // column's exact class. A custom property on <body> would restyle the whole page,
@@ -28,7 +39,8 @@ const roomRule = () => {
   const live = room.rule?.parentStyleSheet?.ownerNode?.isConnected
   if (live && room.selector) return room.rule
   const column = document.querySelector('[class*="_centerCol"]')
-  const selector = column ? [...column.classList].filter(name => name.includes('_centerCol')).map(name => `.${CSS.escape(name)}`).join(',') : ''
+  const selector = mobileFrame() ? mobilePane
+    : column ? [...column.classList].filter(name => name.includes('_centerCol')).map(name => `.${CSS.escape(name)}`).join(',') : ''
   if (live && !selector) return room.rule
   const declarations = room.rule?.style.cssText ?? ''
   room.rule?.parentStyleSheet?.ownerNode?.remove()
@@ -79,7 +91,8 @@ export function installFrameWatch(frame) {
     const animating = column?.closest('[data-animating]') != null
     const width = animating ? null : sidebarTrackWidth()
     const collapsed = dshCollapsed()
-    if (width !== null && collapsed === true) collapsedWidth = width
+    if (mobileFrame()) collapsedWidth = 0
+    else if (width !== null && collapsed === true) collapsedWidth = width
     frame.set((state) => {
       const next = { ...state, viewport: window.innerWidth, collapsedWidth, collapsed: collapsed === true }
       return state.viewport === next.viewport && state.collapsedWidth === next.collapsedWidth && state.collapsed === next.collapsed ? state : next
