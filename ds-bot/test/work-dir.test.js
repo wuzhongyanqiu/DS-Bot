@@ -4,7 +4,7 @@ import { homedir, hostname, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { Session } from '@deepseek-ai/dsh-session'
+import { makeSession } from './harness-fixtures.js'
 import { createRuntime } from '../index.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
 import { dshHomeOf } from '../src/host/folders.js'
@@ -1236,7 +1236,7 @@ test('a group\'s earlier parts page like a Bot\'s own chat', async (t) => {
   // user/message events, then the synthesized group_relay tool/call paired by call
   // id with a tool/result whose message holds the round's replies — the tool name
   // is on the call, never on the result.
-  const session = Session.create('r1')
+  const session = await makeSession(t, 'r1')
   const events = []
   const record = (type, data, opts) => {
     const event = session.append(type, data, opts)

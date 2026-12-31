@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { makeAgent } from './harness-fixtures.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { output } from '../src/host/tools.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
@@ -69,7 +70,7 @@ async function setup(t, { start, steer, tool } = {}) {
   ctx.llm.registerAdapter([route], adapter)
   await mountAgentLoopTestHarness(ctx)
   if (tool) ctx.tools.register(tool)
-  const agent = await ctx.agentLoop.create(id, { provider: route, model: 'default' })
+  const agent = await makeAgent(ctx, id, { provider: route, model: 'default' })
   const of = method => calls.filter(call => call.method === method)
   const events = type => agent.session.snapshotEvents().filter(e => e.type === type)
   agent.followup(input('original'))

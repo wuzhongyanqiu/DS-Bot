@@ -2,6 +2,7 @@
 // module mounts when the switch is on. DS Bot owns what the provider leaves to its
 // caller: per-Bot levels, per-Bot app consent, one-Bot-per-app leases, the
 // indicator, and take-over/hand-back.
+import { visibleToolNames } from '../dsh-compat.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -238,8 +239,7 @@ export function install(rt) {
   }
 
   // ---- Masking: who sees the tools ----
-  const denyNames = agent => (typeof ctx.tools?.schemas === 'function' ? ctx.tools.schemas(agent) : [])
-    .map(schema => schema.name).filter(name => isComputerTool(name))
+  const denyNames = agent => [...visibleToolNames(ctx.tools, agent)].filter(name => isComputerTool(name))
   const maskable = agent => {
     const id = agent?.session?.id ?? agent?.id
     if (enabled() !== true || providerStatus.state !== 'ready' || (sharedAccess && !sharedReady())) return false
@@ -247,7 +247,7 @@ export function install(rt) {
     return bot !== undefined && !bot.isolation && rt.isBotSession(id) && levelOf(bot) !== 'off'
   }
   rt.canUseComputer = agent => maskable(agent)
-    && (!sharedAccess || ctx.tools.schemas(agent).some(tool => tool.name === 'cua'))
+    && (!sharedAccess || visibleToolNames(ctx.tools, agent).has('cua'))
   const isBotAt = id => rt.botOf(rt.selfOf(id)) !== undefined && rt.isBotSession(id)
   const handoffDef = () => handoffTool
   // Every agent gets one application record: 'allow' means the tools and the

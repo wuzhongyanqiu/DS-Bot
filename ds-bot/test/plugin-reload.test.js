@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { makeAgent } from './harness-fixtures.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createRuntime } from '../index.js'
@@ -330,7 +331,7 @@ test('a real DSH loop keeps post-reload input separate from the running task', a
   }
   root.llm.registerAdapter(['reload-test'], new Adapter())
   await mountAgentLoopTestHarness(root)
-  const agent = await root.agentLoop.create(SessionId('b'), { provider: 'reload-test', model: 'test' })
+  const agent = await makeAgent(root, SessionId('b'), { provider: 'reload-test', model: 'test' })
   const home = freshHome()
   const dsh = dshSide()
   dsh.agentMap.set('b', agent)

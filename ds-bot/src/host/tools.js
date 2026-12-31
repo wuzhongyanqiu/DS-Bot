@@ -1,5 +1,6 @@
 // Team tools: the roster, bot-to-bot messages, group chat settings and posts, and the
 // question and view cards. Group rounds and reading chats are in groups.js.
+import { visibleToolNames } from './dsh-compat.js'
 import { randomUUID } from 'node:crypto'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
@@ -1005,9 +1006,9 @@ export function install(rt) {
   // lift-all-and-recompute read the visible set, which shrinks with every mask, so
   // it never matched and recursed forever).
   const reconcileMask = (agent, held, key, wants) => {
-    if (typeof agent.ctx?.tools?.restrict !== 'function' || typeof ctx.tools?.schemas !== 'function') return
+    if (typeof agent.ctx?.tools?.restrict !== 'function') return
     const lifts = held[key] ??= new Map()
-    const names = new Set(ctx.tools.schemas(agent).map(schema => schema.name))
+    const names = visibleToolNames(ctx.tools, agent)
     for (const name of lifts.keys()) names.add(name)
     for (const [name, lift] of [...lifts]) {
       if (wants(name)) continue
@@ -1115,7 +1116,7 @@ export function install(rt) {
     scoped.set(id, held)
     filterBotAssembly(agent, held)
     if (held.restricted !== true && typeof agent.ctx?.tools?.restrict === 'function') {
-      maskHiddenTools(agent, held, new Set(ctx.tools.schemas(agent).map(schema => schema.name)))
+      maskHiddenTools(agent, held, visibleToolNames(ctx.tools, agent))
     }
     applyToolMasks(held)
   }

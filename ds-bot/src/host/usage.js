@@ -10,6 +10,7 @@
 // A call belongs to a Bot (its own chat, its group Sessions, their earlier parts, and
 // any Session forked or spawned under them), to a group chat's own Session, or to the
 // rest of DSH ("other").
+import { sessionPage } from './dsh-compat.js'
 import { randomUUID } from 'node:crypto'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -371,7 +372,7 @@ export function install(rt) {
     const events = []
     let beforeSeq
     for (let reached = false; !reached;) {
-      const page = await ctx.sessionController.page({
+      const page = await sessionPage(ctx.sessionController, {
         address,
         throughSeq: through,
         ...(beforeSeq === undefined ? {} : { beforeSeq }),

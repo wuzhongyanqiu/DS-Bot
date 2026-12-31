@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { makeAgent } from './harness-fixtures.js'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { install as installIndex } from '../src/host/chat-index.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
@@ -230,7 +231,7 @@ async function checkHistory(t, input) {
   ctx.llm.registerAdapter([route], adapter)
   await mountAgentLoopTestHarness(ctx)
   const sessionId = SessionId('codex-delivery')
-  const agent = await ctx.agentLoop.create(sessionId, { provider: route, model: 'default' })
+  const agent = await makeAgent(ctx, sessionId, { provider: route, model: 'default' })
   const idle = new Promise(resolve => {
     const off = ctx.on('agent/status', ({ agent: owner, status }) => {
       if (agent === owner && status === 'idle') { off(); resolve() }

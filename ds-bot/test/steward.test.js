@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { CHECKPOINT_PROMPT, DEFAULT_WINDOW, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from '../src/host/steward.js'
+import { CHECKPOINT_PROMPT, DEFAULT_WINDOW, checkpointCount, checkpointFits, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from '../src/host/steward.js'
 
 test('the lines follow the model: its window less the room for its reply', () => {
   assert.deepEqual(linesFor({ window: 500_000, reserve: 0, checkRatio: 0.8 }), { window: 500_000, usable: 500_000, hard: 475_000, check: 400_000 })
@@ -104,4 +104,14 @@ test('the checkpoint also reads the messages the backend keeps after it', () => 
 test('the checkpoint records unanswered requests as remaining, and does not answer them', () => {
   assert.match(CHECKPOINT_PROMPT, /every request not yet answered in your replies above/)
   assert.match(CHECKPOINT_PROMPT, /The user never sees this summary, so do not do any of the remaining work in it/)
+})
+
+test('a smaller idle checkpoint with recent quotes can stay until the next review without crossing the hard line', () => {
+  const lines = linesFor({ window: 100_000, reserve: 8000, checkRatio: 0.45 })
+  assert.equal(checkpointFits(lines, 48_873, 45_475, false), true)
+  assert.equal(checkpointFits(lines, 48_873, 45_475, true), false)
+  assert.equal(checkpointFits(lines, 48_873, 48_873, false), false)
+  assert.equal(checkpointFits(lines, 48_873, 50_000, false), false)
+  assert.equal(checkpointFits(lines, 91_000, lines.hard - lines.check / 4, false), false)
+  assert.equal(checkpointFits(lines, 91_000, 25_000, true), true)
 })

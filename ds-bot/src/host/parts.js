@@ -14,6 +14,7 @@
 // The next part opens with the handoff package: the note, the latest messages word for
 // word, and where the rest is. Input that arrives meanwhile waits and moves along.
 // read_own_chat searches every part, the condensed messages included.
+import { sessionPage } from './dsh-compat.js'
 import { chatRefs, fileRefs } from './chat-files.js'
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -21,7 +22,7 @@ import { openTurnAt } from './btw.js'
 import { HANDOFF_ACK, HISTORY_TIMEOUT_MS, REPLY_KIND, SOURCE_KIND } from './constants.js'
 import { assembleLlmStream } from './models.js'
 import { parseReplies, relayRange, stackReplies } from '../shared/group-replies.js'
-import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, stewardRequest } from './steward.js'
+import { CHECKPOINT_PROMPT, STEWARD_SYSTEM, checkpointCount, checkpointFits, checkpointTail, checkpointTailNote, checkpointText, linesFor, parseDecision, reviewInterval, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
 import { clip, createClock, escapeRegExp, estimateTokens, splitRef, textOf } from './text.js'
 import { viaOf } from '../shared/im-platforms.js'
@@ -706,8 +707,8 @@ export function install(rt) {
 
   // Condenses the part through its own backend. `inTurn`: before a step of a running
   // turn, through the backend's overflow path, which condenses all but the latest
-  // node; otherwise as an idle maintenance pass. True when the part ended up below
-  // the check line, false when it did not (it then moves on), undefined when a turn
+  // node; otherwise as an idle maintenance pass. True if the checkpoint left room for work, false
+  // when the part must move on, undefined when a turn
   // got in first (the part is checked again when that turn ends).
   async function condense(agent, lines, { inTurn, signal }) {
     const engine = engineOf(agent)
@@ -733,7 +734,7 @@ export function install(rt) {
     const after = tokensOf(agent.session) ?? before
     partBase.set(agent.id, after)
     ctx.logger.info('ds-bot: %s condensed from %d to %d tokens (check line %d, hard line %d)', agent.id, before ?? -1, after ?? -1, lines.check, lines.hard)
-    return after < lines.check
+    return checkpointFits(lines, before, after, inTurn)
   }
 
   // The note a part opened with, as the fresh part shows it. A note DS Bot put
@@ -859,7 +860,7 @@ export function install(rt) {
   const currentOf = owner => (owner.roomId === undefined ? rt.chatOf(owner.botId)
     : owner.botId === undefined ? rt.sessionOfRoom(rt.roomOf(owner.roomId))
       : rt.roomOf(owner.roomId)?.sessions?.[owner.botId])
-  const grown = (sessionId, tokens, lines) => tokens >= (partBase.get(sessionId) ?? 0) + lines.check / 4
+  const grown = (sessionId, tokens, lines) => tokens >= (partBase.get(sessionId) ?? 0) + reviewInterval(lines)
   // A read-only process (another dsh holds the team) neither condenses nor switches.
   const readOnly = () => rt.readOnly() !== undefined
 
@@ -1503,7 +1504,13 @@ export function install(rt) {
     void ctx.workspaceRegistry.unarchiveSession(sessionId)
       .catch(error => rt.warn('ds-bot: current Session %s is archived in DSH and could not be taken out: %s', sessionId, error))
   }
-  ctx.on('workspace/session-stop', keepCurrent)
+  // Newer DSH also stops sessions for permanent deletion. Only its
+  // archive event identifies a single reversible archive. Older hosts
+  // pass that single id directly to the stop hook.
+  ctx.on('workspace/session-archived', keepCurrent)
+  ctx.on('workspace/session-stop', request => {
+    if (request.sessionId !== undefined) keepCurrent(request)
+  })
   ctx.on('workspace/session-activity', (request, next) => {
     keepCurrent(request)
     return next()
@@ -1664,7 +1671,7 @@ export function install(rt) {
     // An archived earlier part may have no live agent left; its stored events
     // still page fine, so resolve failure only drops the live-session cap.
     const agent = await rt.resolveAgent(part.sessionId).catch(() => undefined)
-    const page = await ctx.sessionController.page({
+    const page = await sessionPage(ctx.sessionController, {
       address: { kind: 'session', sessionId: part.sessionId },
       ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
       ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
@@ -1677,7 +1684,7 @@ export function install(rt) {
       // hold its own turn/start would lose their turn; walk back for it.
       let before = events[0]?.seq
       while (Number.isInteger(before) && seedTurn === undefined) {
-        const back = await ctx.sessionController.page({
+        const back = await sessionPage(ctx.sessionController, {
           address: { kind: 'session', sessionId: part.sessionId },
           beforeSeq: before,
           maxMessages: EARLIER_PAGE,
@@ -1796,7 +1803,7 @@ export function install(rt) {
     try {
       let beforeSeq
       for (let pages = 0; pages < 10; pages += 1) {
-        const page = await ctx.sessionController.page({
+        const page = await sessionPage(ctx.sessionController, {
           address: { kind: 'session', sessionId },
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: EARLIER_PAGE,

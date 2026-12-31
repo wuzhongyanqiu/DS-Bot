@@ -16,6 +16,7 @@ import { join } from 'node:path'
 import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { answerSender, cutOffText, failureLine, turnFailure } from './turns.js'
 import { textOf } from './text.js'
+import { sessionHistory } from './dsh-compat.js'
 
 // Long enough for DSH to finish opening its workspaces after a start.
 export const RESUME_DELAY_MS = 3000
@@ -325,10 +326,7 @@ export function install(rt) {
   // A Session's durable log, as DSH keeps it: what happened there, and what it said.
   // Undefined when this DSH cannot read it, or when the Session is gone.
   async function logOf(sessionId) {
-    const inspect = ctx.sessionController?.inspect
-    if (typeof inspect !== 'function') return undefined
-    const seen = await inspect(sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS)).catch(() => undefined)
-    return Array.isArray(seen?.events) ? seen.events : undefined
+    return sessionHistory(ctx, sessionId, AbortSignal.timeout(HISTORY_TIMEOUT_MS)).catch(() => undefined)
   }
 
   // A turn that ended while DS Bot was not watching it: its answer may exist and never

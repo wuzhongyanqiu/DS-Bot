@@ -1,3 +1,4 @@
+import { sessionPage } from './dsh-compat.js'
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -76,7 +77,7 @@ async function readLinked(rt, scope, link) {
 export async function readReplyLink(rt, botId, sessionId, seq, path, root) {
   if (!Number.isSafeInteger(seq) || rt.chatOwners.get(sessionId) !== botId || rt.chatOf(botId) !== sessionId ||
     rt.isPrivate(botId) || rt.botOf(botId)?.isolation) throw missing()
-  const page = await rt.ctx.sessionController.page({
+  const page = await sessionPage(rt.ctx.sessionController, {
     address: { kind: 'session', sessionId }, throughSeq: seq, maxMessages: 1,
   }, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
   const event = page.records.find(row => row.event.seq === seq)?.event
@@ -120,7 +121,7 @@ export async function readChatFile(rt, body, roomItems) {
     signal.throwIfAborted()
     let beforeSeq
     do {
-      const page = await rt.ctx.sessionController.page({ address: { kind: 'session', sessionId: id }, ...(beforeSeq !== undefined ? { beforeSeq } : {}), maxMessages: 250 }, signal)
+      const page = await sessionPage(rt.ctx.sessionController, { address: { kind: 'session', sessionId: id }, ...(beforeSeq !== undefined ? { beforeSeq } : {}), maxMessages: 250 }, signal)
       const events = page.records.map(record => record.event)
       if (link || attachmentId?.startsWith('link:')) {
         const items = room

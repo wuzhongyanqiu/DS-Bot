@@ -26,6 +26,16 @@ export function linesFor({ window, reserve, checkRatio }) {
   return { window: declared, usable, hard, check: Math.min(Math.floor(usable * ratio), hard) }
 }
 
+// Newer DSH checkpoints retain a quote of the recent conversation. A
+// successful idle checkpoint can still be above the soft review line.
+// Give it the same growth interval the next review waits for, but never
+// consume the hard limit or continue a step that needed more room.
+export const reviewInterval = lines => lines.check / 4
+export function checkpointFits(lines, before, after, inTurn) {
+  return after < lines.check ||
+    (!inTurn && after < before && after + reviewInterval(lines) < lines.hard)
+}
+
 export const STEWARD_SYSTEM = [
   'You are the context steward of an AI assistant\'s long-running conversation. The conversation has grown long, and room has to be made now in one of two ways. You choose which.',
   '',

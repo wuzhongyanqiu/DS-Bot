@@ -7,6 +7,7 @@
 // The index is derived from the Session logs: a part catches up when it is read, an
 // ended part is sealed once it is complete, and deleting the file only costs a
 // rebuild. Without SQLite, read_own_chat scans the logs as before.
+import { sessionPage } from './dsh-compat.js'
 import { mkdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ANCHOR_LINE_MAX, HISTORY_PAGE, HISTORY_PAGES_MAX, HISTORY_TIMEOUT_MS, OWN_CHAT_BRIEF, OWN_CHAT_LINE_MAX, OWN_CHAT_READ, OWN_CHAT_SEARCH } from './constants.js'
@@ -55,7 +56,7 @@ export function install(rt) {
     const throughSeq = Number(agent.session.seq) - 1
     let beforeSeq
     for (let pages = 0; throughSeq >= 0 && pages < maxPages; pages += 1) {
-      const page = await ctx.sessionController.page({
+      const page = await sessionPage(ctx.sessionController, {
         address: { kind: 'session', sessionId },
         throughSeq,
         ...(beforeSeq === undefined ? {} : { beforeSeq }),

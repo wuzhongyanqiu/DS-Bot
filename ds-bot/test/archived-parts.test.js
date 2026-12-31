@@ -31,6 +31,7 @@ async function dshRegistry(t, root, live, plugin) {
     name: 'plugin-hooks',
     apply: (inner) => {
       const hooks = name => plugin.listeners.get(name) ?? []
+      inner.on('workspace/session-archived', payload => Promise.all(hooks('workspace/session-archived').map(listener => listener(payload))))
       inner.on('workspace/session-stop', payload => Promise.all(hooks('workspace/session-stop').map(listener => listener(payload))))
       inner.on('workspace/session-activity', (payload, next) => hooks('workspace/session-activity').reduceRight((rest, listener) => () => listener(payload, rest), next)())
     },

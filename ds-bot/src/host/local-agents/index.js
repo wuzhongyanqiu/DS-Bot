@@ -2,6 +2,7 @@
 // CLI, Claude Code, Codex, ACP agents). install() scans for the CLIs, registers
 // one DSH LLM adapter for the routes it found, keeps the custom agents and the
 // Session→CLI-session map in state, and serves the Settings page.
+import { visibleToolNames } from '../dsh-compat.js'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -41,7 +42,7 @@ export function bridgeTools(rt, { sessionId, provider, tools = [] }) {
   const bot = rt.botOf(rt.selfOf(sessionId))
   const agent = rt.ctx.get('agents')?.get(sessionId)
   if (!agent || !bot || !rt.isBotSession(sessionId) || bot.isolation === true) return []
-  const current = new Set(rt.ctx.tools.schemas(agent).map(schema => schema.name))
+  const current = visibleToolNames(rt.ctx.tools, agent)
   const allowed = name => {
     if (!current.has(name)) return false
     if (team.has(name)) return true

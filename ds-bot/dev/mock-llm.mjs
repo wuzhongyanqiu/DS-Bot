@@ -288,7 +288,14 @@ function decide(body) {
     }
   }
 
-  const userText = textOf(last?.content).trim()
+  // DSH 0.4 can prepend a completed checkpoint to the next actual user
+  // input in the same provider message. Match commands only after that
+  // frame, never against the tasks quoted inside it.
+  const texts = textBlocks(last?.content)
+  const closing = texts[0]?.startsWith('This is an automatically generated checkpoint')
+    ? texts.findIndex(value => value.startsWith('</compacted-summary>') || value === '</recent-messages>')
+    : -1
+  const userText = closing < 0 ? textOf(last?.content).trim() : texts.slice(closing + 1).join('\n').trim()
   // "撑爆": the provider rejects the request as past its window.
   if (userText.startsWith('撑爆')) return 'overflow'
   // A file in the message (a long Bot message, a file the user sent): DSH gives its saved

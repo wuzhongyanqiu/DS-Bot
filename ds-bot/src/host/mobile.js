@@ -3,6 +3,7 @@
 // a versioned handshake, group chats as display items, notices that a client which
 // was away (a phone in the background, a dropped link) reads back on its return,
 // profile photos by reference, direct memory edits, and usage totals for one Bot.
+import { sessionPage } from './dsh-compat.js'
 import { chatFile, chatRefs, readChatFile, fileRefs } from './chat-files.js'
 import { imageType } from '../shared/chat-files.js'
 import { createHash, randomUUID } from 'node:crypto'
@@ -292,7 +293,7 @@ export function install(rt) {
       if (index === parts.length - 1) throw error
       return undefined
     })
-    const page = await ctx.sessionController.page({
+    const page = await sessionPage(ctx.sessionController, {
       address: { kind: 'session', sessionId: part.sessionId },
       ...(agent ? { throughSeq: Number(agent.session.seq) - 1 } : {}),
       ...(Number.isInteger(cursor?.beforeSeq) ? { beforeSeq: cursor.beforeSeq } : {}),
@@ -382,7 +383,7 @@ export function install(rt) {
     for (const targetId of sessions) {
       let beforeSeq
       for (;;) {
-        const page = await ctx.sessionController.page({
+        const page = await sessionPage(ctx.sessionController, {
           address: { kind: 'session', sessionId: targetId },
           ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           maxMessages: 500,
