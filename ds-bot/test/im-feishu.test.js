@@ -405,3 +405,81 @@ test('a timeout before Feishu sends headers is ambiguous only for delivery', asy
   fail = false
   await assert.rejects(handle.send(chat, { text: 'another' }), { unknown: true })
 })
+
+const pushMessage = (fake, id, key = 'oc_1', image = false) => {
+  const content = JSON.stringify(image ? { image_key: id } : { text: id })
+  fake.push(fake.sockets[0], fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: key, message_id: id, message_type: image ? 'image' : 'text', content,
+  }), { messageId: id }))
+}
+
+test('a slow Feishu image holds its own text and card, never another chat or ACKs', async t => {
+  const events = []
+  const pending = Promise.withResolvers()
+  const { fake } = await connected(t, name => name.includes('/resources/') ? pending.promise : undefined, {
+    onMessage: msg => events.push([msg.messageId, msg.images[0]?.mediaType]),
+    onAction: action => events.push([action.data]),
+  })
+  assert.ok(await until(() => fake.sockets[0]))
+  pushMessage(fake, 'img', 'oc_1', true)
+  pushMessage(fake, 'caption')
+  fake.push(fake.sockets[0], fake.dataFrame('card', {
+    event: { context: { open_chat_id: 'oc_1' }, action: { value: { v: 'vote' } } },
+  }, { messageId: 'card' }))
+  pushMessage(fake, 'other', 'oc_2')
+  assert.ok(await until(() => events.length > 0 && fake.frames.filter(({ frame }) => frame.method === 1).length === 4))
+  assert.deepEqual(events, [['other', undefined]])
+  pending.resolve(new Response(Buffer.from([0xff, 0xd8, 0xff, 0x00])))
+  assert.ok(await until(() => events.length === 4))
+  assert.deepEqual(events.slice(1), [['img', 'image/jpeg'], ['caption', undefined], ['vote']])
+})
+
+test('Feishu rejects oversized or unrecognized image data and keeps the queue moving', async t => {
+  const events = []
+  const { fake } = await connected(t, name => {
+    if (name.endsWith('/resources/large')) return new Response('large', { headers: { 'content-length': String(21 * 1024 * 1024) } })
+    if (name.endsWith('/resources/broken')) return new Response('not an image')
+  }, { onMessage: msg => events.push([msg.messageId, msg.images.length, !!msg.mediaFailed]) })
+  assert.ok(await until(() => fake.sockets[0]))
+  pushMessage(fake, 'large', 'oc_1', true)
+  pushMessage(fake, 'broken', 'oc_1', true)
+  pushMessage(fake, 'text')
+  assert.ok(await until(() => events.length === 3))
+  assert.deepEqual(events, [['large', 0, true], ['broken', 0, true], ['text', 0, false]])
+})
+
+test('stopping Feishu cancels an image download and drops its queued follow-up', async t => {
+  let download
+  const events = []
+  const { fake, handle } = await connected(t, (name, init) => {
+    if (!name.includes('/resources/')) return
+    download = init
+    return new Promise((resolve, reject) => init.signal?.addEventListener('abort', () => reject(init.signal.reason)))
+  }, { onMessage: msg => events.push(msg.messageId) })
+  assert.ok(await until(() => fake.sockets[0]))
+  pushMessage(fake, 'img', 'oc_1', true)
+  pushMessage(fake, 'later')
+  assert.ok(await until(() => download && fake.frames.filter(({ frame }) => frame.method === 1).length === 2))
+  handle.stop()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(download.signal?.aborted, true)
+  assert.deepEqual(events, [])
+})
+
+test('a receive-only Feishu connection refreshes before downloading an image', async t => {
+  let authorization
+  const events = []
+  const { fake } = await connected(t, (name, init) => {
+    if (!name.includes('/resources/')) return
+    authorization = init.headers.authorization
+    return new Response(Buffer.from('GIF89a'))
+  }, { onMessage: msg => events.push(msg) })
+  assert.ok(await until(() => fake.sockets[0]))
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now() + 7_300_000)
+  pushMessage(fake, 'img', 'oc_1', true)
+  assert.ok(await until(() => events.length === 1))
+  assert.equal(fake.tokens.length, 2)
+  assert.equal(authorization, `Bearer ${fake.tokens[1]}`)
+  assert.equal(events[0].images[0].mediaType, 'image/gif')
+})

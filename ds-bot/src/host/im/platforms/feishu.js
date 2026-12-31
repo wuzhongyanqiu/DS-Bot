@@ -7,7 +7,7 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { fetchTimeoutOf, fetchWithDeadline, readJson } from './media.js'
+import { createChatQueue, detectImageMediaType, fetchTimeoutOf, fetchWithDeadline, IMAGE_LIMIT, MEDIA_TIMEOUT_MS, readCappedBytes, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
 const TEXT_LIMIT = 4000
@@ -170,8 +170,9 @@ export default {
       payloadType: 'json',
     }))
 
-    const dispatch = async (type, body) => {
-      const payload = JSON.parse(body.toString('utf8'))
+    const inOrder = createChatQueue()
+    const dispatch = async (type, payload) => {
+      if (stopped) return
       if (type === 'event' && payload.header?.event_type === 'im.message.receive_v1') {
         const event = payload.event ?? {}
         const message = event.message ?? {}
@@ -180,15 +181,20 @@ export default {
         const content = safeJson(message.content)
         const text = String(content.text ?? '').replace(/@_user_\d+/g, '').trim()
         const images = []
-        if (message.message_type === 'image' && content.image_key !== undefined) {
-          const bytes = await freshToken().then(token => resource(env, apiBase(env, fields), token, message.message_id, content.image_key, 'image')).catch(() => undefined)
-          if (bytes !== undefined) images.push({ mediaType: 'image/png', data: Buffer.from(bytes).toString('base64') })
+        if (message.message_type === 'image') {
+          const bytes = content.image_key && message.message_id
+            ? await freshToken().then(token => imageBytes(env, apiBase(env, fields), token, message.message_id, content.image_key, signal)).catch(() => undefined)
+            : undefined
+          if (stopped) return
+          const mediaType = detectImageMediaType(bytes)
+          if (mediaType) images.push({ mediaType, data: bytes.toString('base64') })
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
         await handlers.onMessage({
           chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
           sender: { id: String(sender), name: String(sender) },
           text, images, files: [],
+          ...(message.message_type === 'image' && !images.length ? { mediaFailed: true } : {}),
           mentioned, messageId: String(message.message_id ?? ''),
         })
       }
@@ -262,7 +268,13 @@ export default {
           frame.payload = Buffer.concat([...held.received.keys()].sort((a, b) => a - b).map(s => held.received.get(s)))
           parts.delete(messageId)
         }
-        void dispatch(type, frame.payload).catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
+        // ACK first. A slow image holds only the messages and actions in its own chat.
+        const payload = safeJson(frame.payload?.toString('utf8'))
+        if (!payload || typeof payload !== 'object') return
+        const key = String(payload.event?.context?.open_chat_id ?? payload.event?.message?.chat_id ?? '')
+        const run = () => dispatch(type, payload)
+        void (key ? inOrder(key, run) : run())
+          .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
       socket.addEventListener('open', () => { openFailures = 0; handlers.onStatus({ state: 'ready' }) })
       socket.addEventListener('close', () => {
@@ -424,10 +436,12 @@ async function api(env, base, token, path, { method = 'GET', body, signal, deliv
   return json
 }
 
-async function resource(env, base, token, messageId, key, type) {
-  const response = await env.fetch(`${base}/open-apis/im/v1/messages/${messageId}/resources/${key}?type=${type}`, {
-    headers: { authorization: `Bearer ${token}` },
-  })
-  if (!response.ok) return undefined
-  return new Uint8Array(await response.arrayBuffer())
+async function imageBytes(env, base, token, messageId, key, signal) {
+  const url = `${base}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/resources/${encodeURIComponent(key)}?type=image`
+  return fetchWithDeadline(env.fetch, url, {
+    headers: { authorization: `Bearer ${token}` }, signal, redirect: 'manual',
+  }, async response => {
+    if (!response.ok) return undefined
+    return (await readCappedBytes(response, IMAGE_LIMIT)).bytes
+  }, fetchTimeoutOf(env, MEDIA_TIMEOUT_MS))
 }
