@@ -7,8 +7,10 @@ const LIFE = 24 * 60 * 60 * 1000
 const MAX = 32
 const MAX_PENDING = 128
 const QUIET_MS = 30_000
-const command = /^(?:\/(help|review|files|status|diff|file)(?:\s+(\d{1,3}))?|(帮助|验收|文件|进度|改动)\s*(\d{1,3})?)$/i
-const aliases = { 帮助: 'help', 验收: 'review', 文件: 'files', 进度: 'status', 改动: 'diff' }
+const command = /^(?:\/(help|review|status|diff)|(帮助|验收|进度|改动))$/i
+const aliases = { 帮助: 'help', 验收: 'review', 进度: 'status', 改动: 'diff' }
+const fileCommand = /^(?:\/files?\b|文件)\s*(?:(#[\da-f]{8})(?:\s+|$))?(全部|all|\d{1,3}(?:[\s、,，]+\d{1,3})*)?$/i
+const fileTag = task => '#' + task.id.slice(0, 8)
 // Match the whole text only. A qualification, another instruction or media
 // belongs to the ordinary user-input path.
 const statusQuestion = /^(?:现在)?(?:怎么样了|还?在吗|回我一下|卡住了吗|进度|进度怎么样了?|进度如何|进展如何|到哪一步了|做到哪了|有进展吗|还在跑吗|好了吗|(?:处理|做)完了吗|完成了吗)\s*[？?！!。…]*$/u
@@ -70,7 +72,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   }
   const url = task => task.mirror ? undefined : rt.reviewUrl?.(task.id)
   const link = task => url(task) ? '\n' + say('用 Safari 查看 ', 'Open in Safari ') + url(task) : ''
-  const files = task => task.files.map(({ name }, index) => (index + 1) + '. ' + name).join('\n')
+  const files = task => task.files.length ? fileTag(task) + '\n' + task.files.map(({ name }, index) => (index + 1) + '. ' + name).join('\n') : ''
   const buttons = task => task.files.map(file => {
     file.action ??= 'f:' + randomUUID()
     return { data: file.action, label: file.name }
@@ -90,7 +92,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   })[task.status], deliveryNote(task)].filter(Boolean).join(' ')
   const mine = (t, conn, msg) => msg.chat.kind === 'direct' && t.connId === conn.id &&
     t.chat.key === msg.chat.key && t.sender === msg.sender.id && valid(t)
-  const latest = (conn, msg, includeMirrors) => [...tasks.values()].reverse().find(t => (includeMirrors || !t.mirror) && mine(t, conn, msg))
+  const latest = (conn, msg) => [...tasks.values()].reverse().find(t => !t.mirror && mine(t, conn, msg))
   const canContinue = task => !task.superseded && ![...tasks.values()].some(other => !other.mirror && other !== task && other.session === task.session && other.order > task.order)
   const directAllowed = task => task.chat.key === task.sender && soleDirect(connection(task.connId), task.chat.key, task.target.botId)
   const sameOwner = (a, b) => a.connId === b.connId && a.chat.key === b.chat.key && a.sender === b.sender
@@ -115,6 +117,42 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     })
   }
 
+  // A list belongs to a reply, not to the most recent prompt. A new
+  // attachment-free question (even a queued one) leaves it usable.
+  async function selectFiles(conn, msg, match) {
+    const scoped = [...tasks.values()].filter(task => mine(task, conn, msg))
+    await Promise.all(scoped.map(t => t.pending))
+    const tag = match[1]?.toLowerCase()
+    const lists = scoped.filter(t => mine(t, conn, msg) && t.files.length && (!tag || tag === fileTag(t)))
+      .sort((a, b) => b.fileOrder - a.fileOrder)
+    const task = lists[0]
+    if (!task || (tag && lists.length !== 1)) {
+      enqueue(conn, msg.chat.key, { chat: msg.chat,
+        valid: () => connection(conn.id) === conn && paired(conn, msg.sender.id),
+        text: say('没有可用的文件清单。请让 Bot 重新列出原文件的链接。', 'No current file list. Ask the Bot to list the original file links again.') })
+      return
+    }
+    const all = /^(全部|all)$/i.test(match[2])
+    const indices = all ? task.files.map((_, i) => i)
+      : match[2] ? [...new Set(match[2].split(/[\s、,，]+/).map(n => Number(n) - 1))] : []
+    const invalid = indices.some(i => !task.files[i])
+    const ambiguous = !tag && !invalid && indices.length && !(task.confirmedUntil > Date.now()) && lists.slice(1).some(other =>
+      (all && task.files.length !== other.files.length) || indices.some(i => {
+        const file = other.files[i]
+        return file && (file.path !== task.files[i].path || file.hash !== task.files[i].hash)
+      }))
+    if (!indices.length || ambiguous || invalid) {
+      const note = invalid ? say('编号不在清单中，本次未发送文件。', 'Invalid number. No files were sent.')
+        : ambiguous ? say('有多份文件清单。请核对下面的文件名，或点原答复的文件卡。', 'Multiple lists match. Check the names below or use the original file card.') : ''
+      const hint = say('可点卡片，也可回复「文件 ' + fileTag(task) + ' 1」取第一份。', 'Choose a button or send /file ' + fileTag(task) + ' 1 for the first file.')
+      const order = task.fileOrder
+      queue(task, { text: [note, files(task), hint].filter(Boolean).join('\n'), buttons: buttons(task),
+        after: () => { if (task.fileOrder === order && !tag) task.confirmedUntil = Date.now() + 300_000 } })
+      return
+    }
+    for (const i of indices) deliver(task, i)
+  }
+
   // A choice is scoped to one file in one answer. Old cards never fall
   // through to the newest task or to a pending approval.
   function pick(conn, msg) {
@@ -134,6 +172,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     // History pressure must never disown an admitted turn. Only completed
     // records which have finished preparing and sending can be evicted.
     const history = [...tasks.values()].filter(t => !inFlight(t) && !t.sending)
+      .sort((a, b) => (a.fileOrder ?? 0) - (b.fileOrder ?? 0))
     while (history.length >= MAX) expire(history.shift())
     if (tasks.size >= MAX_PENDING + MAX || (!mirror && [...tasks.values()].filter(inFlight).length >= MAX_PENDING)) return
     const id = randomUUID()
@@ -146,7 +185,7 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     tasks.set(id, task)
     task.readLink = async (path, seq) => {
       if (!valid(task) || !directAllowed(task)) throw unavailable()
-      return readReplyLink(rt, task.target.botId, task.session, seq, path)
+      return readReplyLink(rt, task.target.botId, task.session, seq, path, task.root)
     }
     return task
   }
@@ -355,18 +394,36 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
     }
   }
 
+  let fileOrder = 0
   function publish(task, body, seq, receipt) {
     clearTimeout(task.quiet)
     task.lastAnswerAt = Date.now()
     task.sending = (task.sending ?? 0) + 1
+    // One assistant/message can contain several text blocks. Only the last
+    // file block offers choices, with stable positions for the entire reply.
+    let offer
+    if (reviewLinks(body).length) {
+      if (!task.offer || task.offer.seq !== seq || !Number.isSafeInteger(seq)) task.offer = { seq, added: 0 }
+      offer = task.offer
+      offer.last = ++fileOrder
+    }
+    const position = offer?.last
     const prepared = task.pending.then(async () => {
       if (task.mirror) task.root = await reviewRoot(rt, task.folder).catch(() => undefined)
       if (!valid(task)) return
-      const { text, added } = await collectFiles(rt, task, body.slice(0, 96000), seq)
+      const { text, added, blocked } = await collectFiles(rt, task, body.slice(0, 96000), seq)
       task.text = (task.text + '\n' + text).trim().slice(-32000)
-      const hint = added ? '\n\n' + files(task) + '\n' + say('选中附件后确认，或回复「文件 1」取第一份。', 'Select a file and confirm, or send /file 1 for the first file.') : ''
-      return { text: text + hint + link(task), buttons: added ? buttons(task) : undefined }
-    }).catch(() => ({ text: reviewText(rt, body) }))
+      if (offer) offer.added += added
+      const list = offer && offer.last === position && offer.added
+      if (list) {
+        task.fileOrder = position
+        task.confirmedUntil = undefined
+      }
+      const hint = list ? '\n\n' + files(task) + '\n' + say('选中附件后确认，或回复「文件 ' + fileTag(task) + ' 1」取第一份，「文件 ' + fileTag(task) + ' 全部」取全部。',
+        'Select a file and confirm, or send /file ' + fileTag(task) + ' 1 for the first file or /file ' + fileTag(task) + ' all for all.') : ''
+      const notice = blocked ? '\n' + say('有附件未通过位置、内容或大小检查，或文件已不可用。请在工作目录重新生成。', 'Some files are unavailable or outside the location, content or size limits. Regenerate them in the workspace.') : ''
+      return { text: text + hint + notice + link(task), buttons: list ? buttons(task) : undefined }
+    }).catch(() => ({ text: say('答复整理失败，请在桌面查看原文。', 'Could not prepare this reply. Check the desktop chat.') }))
     task.pending = prepared.then(() => {})
     // Reserve the FIFO slot before any file I/O. A later text reply or a
     // faster second lookup must not overtake the card it refers to.
@@ -400,9 +457,11 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
   // visible files only to an unambiguous, already paired private chat.
   function mirror(conn, chat, botId, session, body, seq) {
     if (conn.platform !== 'wecom' || chat.kind !== 'direct' || rt.chatOf(botId) !== session ||
-      !Number.isSafeInteger(seq) || !chatLinks(body).length || !allowed({ botId }) || !soleDirect(conn, chat.key, botId)) return false
-    const task = create(conn, { chat, sender: { id: chat.key } }, { botId }, true)
+      !Number.isSafeInteger(seq) || !reviewLinks(body).length || !allowed({ botId }) || !soleDirect(conn, chat.key, botId)) return false
+    const task = [...tasks.values()].find(t => t.mirror && t.seq === seq && t.session === session && t.connId === conn.id
+      && t.chat.key === chat.key && valid(t)) ?? create(conn, { chat, sender: { id: chat.key } }, { botId }, true)
     if (!task) return false
+    task.seq = seq
     publish(task, body, seq)
     return true
   }
@@ -460,33 +519,36 @@ export function createReviews(rt, { connection, resolveTarget, paired, enqueue, 
 
   async function handle(conn, msg, body) {
     if (conn.platform !== 'wecom') return false
+    const selection = body.length <= 128 && msg.chat.kind === 'direct' && fileCommand.exec(body)
+    if (selection) {
+      await selectFiles(conn, msg, selection)
+      return true
+    }
     const match = command.exec(body)
     const check = !match && body.length <= 64 && statusQuestion.test(body)
     if (msg.chat.kind === 'direct' && (check || body === '进度' || body.toLowerCase() === '/status')) {
       // A newer instruction can still be in the inbox during a long tool.
       // Report the running task, without replacing its owner or file choices.
-      const latestTask = latest(conn, msg, false)
+      const latestTask = latest(conn, msg)
       const running = latestTask && active.get(latestTask.session)
       if (running && mine(running, conn, msg) && progress(running, check ? body : undefined, msg.messageId)) return true
     }
     if (!match) return false
-    const op = match[1]?.toLowerCase() ?? aliases[match[3]]
-    const number = match[2] ?? match[4]
+    const op = match[1]?.toLowerCase() ?? aliases[match[2]]
     const reply = text => enqueue(conn, msg.chat.key, { chat: msg.chat, text })
     if (op === 'help') {
-      reply(say('单聊可发「进度」「验收」「改动」「文件」「文件 1」。直接发消息可插话，用 /steer 内容 可获取接收确认，/queue 内容 可排队，/stop 请求停止。请让 Bot 用 Markdown 链接列出交付物。', 'In a direct chat use /status, /review, /diff, /files or /file 1. Send directly to steer, /steer text for confirmation, /queue text to wait or /stop to interrupt. Ask the Bot for Markdown links to deliverables.'))
+      reply(say('单聊可发「进度」「验收」「改动」。发「文件」查看清单，点原卡片或回复「文件 1 2」「文件 全部」领取。多份清单请带上对应的 #编号。直接发消息可插话，用 /steer 内容 获取接收确认，/queue 内容 排队，/stop 请求停止。', 'In a direct chat use /status, /review or /diff. Send /files to list attachments, then use the original card, /file 1 2 or /file all. Include the list #ID for a specific reply. Use /steer text for confirmation, /queue text to wait or /stop to interrupt.'))
       return true
     }
-    const task = latest(conn, msg, op === 'file' || op === 'files')
+    const current = latest(conn, msg)
+    const running = current && active.get(current.session)
+    const task = running && mine(running, conn, msg) ? running : current
     if (!task) {
       reply(say('暂无可查看的单聊任务。请先在已配对的单聊里发起任务。', 'Start a task in a paired direct chat first.'))
       return true
     }
     await task.pending
-    if (op === 'file' || op === 'files') {
-      if (number) deliver(task, Number(number) - 1)
-      else queue(task, { text: files(task) || say('暂无可取的交付物。', 'No deliverables yet.'), buttons: buttons(task) })
-    } else if (op === 'diff') {
+    if (op === 'diff') {
       const diff = task.diff
       const note = diff ? say('已跟踪的代码改动，跳过 ', 'Tracked code changes. Skipped ') + diff.skipped + '\n' + diff.paths.join('\n') : ''
       const patch = diff?.patch ? '\n' + diff.patch.slice(0, 6000) + (diff.patch.length > 6000 || diff.truncated ? '\n…' : '') : ''

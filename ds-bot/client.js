@@ -17136,25 +17136,31 @@ var SKIP = /^(?: {0,3})(?:```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}(?:```|~~~)[ \t]*\r?
 var LINK = /(!?)\[([^\]\r\n]*)\]\(\s*(<[^<>\r\n]+>|(?:\\[()]|\([^()\r\n]*\)|[^()\\\r\n])+?)\s*\)/g;
 var IMAGES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
 var imageType = (name) => Object.hasOwn(IMAGES, name.split(".").at(-1).toLowerCase()) ? IMAGES[name.split(".").at(-1).toLowerCase()] : void 0;
-function destination(raw) {
+function destination(raw, relative) {
   const path2 = raw.trim().replace(/[ \t]+(?:"[^"]*"|'[^']*')$/, "").replace(/^<(.+)>$/, "$1").replace(/^file:\/\/(?:localhost)?(?=\/)/i, "").replace(/\\([()])/g, "$1").replace(/#L[1-9]\d*(?:-L[1-9]\d*)?$/, "");
-  if (!/^(?:\/(?!\/)|[a-z]:\/)/i.test(path2)) return;
+  const absolute = /^(?:\/(?!\/)|[a-z]:\/)/i.test(path2);
+  if (!absolute && !relative) return;
   let decoded;
   try {
     decoded = decodeURIComponent(path2);
   } catch {
     return;
   }
+  if (!absolute) {
+    if (/^(?:[~/]|[a-z][a-z\d+.-]*:)/i.test(decoded) || decoded.includes(":")) return;
+    decoded = decoded.replace(/^\.\//, "");
+    if (decoded.startsWith("/")) return;
+  }
   if (/[\\?#<>]/.test(decoded) || decoded.includes("//") || decoded.split("/").some((s) => s === ".." || s === ".")) return;
   if ([...decoded].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) return;
   return decoded;
 }
-function chatLinks(text) {
+function chatLinks(text, { relative = false } = {}) {
   if (!text?.includes("](")) return [];
   const links = [];
   const parse2 = (body, base) => {
     for (const m of body.matchAll(LINK)) {
-      const path2 = destination(m[3]);
+      const path2 = destination(m[3], relative);
       const name = path2?.split("/").at(-1);
       if (!name || name.startsWith(".") || path2.length > 4096) continue;
       links.push({ path: path2, name, label: m[2] || name, image: imageType(name), start: base + m.index, end: base + m.index + m[0].length });

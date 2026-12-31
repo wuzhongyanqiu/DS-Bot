@@ -58,30 +58,37 @@ export function reviewLinks(body) {
 
 export async function collectFiles(rt, task, body, seq) {
   const links = reviewLinks(body)
-  const absolute = new Map(chatLinks(body).map(link => [link.start, link]))
+  const choices = new Map(chatLinks(body, { relative: true }).map(link => [link.start, link]))
   const files = task.files
   const start = files.length
+  let recognized = 0
   for (const link of links.slice(0, MAX_OUTBOUND_FILES)) {
     if (!task.root || files.length >= MAX_OUTBOUND_FILES) break
     try {
       const path = resolve(task.root, cleanLocalTarget(link.path))
-      if (files.some(file => file.path === path)) continue
-      const explicit = absolute.get(link.start)
+      if (files.some(file => file.path === path && file.seq === seq)) { recognized++; continue }
+      const explicit = choices.get(link.start)
       const outside = !within(path, task.root)
       const direct = task.mirror || outside || !FILE_EXTENSIONS.has(extname(path).toLowerCase())
-      if (direct && (!task.readLink || !explicit || resolve(explicit.path) !== path || explicit.end !== link.end)) continue
+      if (direct && (!task.readLink || !explicit || resolve(task.root, explicit.path) !== path || explicit.end !== link.end)) continue
       // An off-workspace link must also pass the private chat's own image
       // policy. Never treat an absolute path as a new delivery root.
       if (outside && (!explicit.image || dirname(path) !== resolve(homedir(), 'Desktop'))) continue
       const data = direct ? await task.readLink(path, seq) : await readDeliveryBytes(rt, task.root, path)
+      const hash = digest(data)
+      if (files.some(file => file.path === path && file.hash === hash)) { recognized++; continue }
       const name = basename(path)
       if (name.length > 160 || task.total + data.length > MAX_OUTBOUND_FILE_BYTES) continue
       task.total += data.length
-      files.push({ path, name, direct, seq, size: data.length, hash: digest(data), image: /\.(?:jpe?g|png)$/i.test(name) && data.length <= 2 * 1024 * 1024 && ['image/jpeg', 'image/png'].includes(detectImageMediaType(data)) })
+      recognized++
+      files.push({ path, name, direct, seq, size: data.length, hash, image: /\.(?:jpe?g|png)$/i.test(name) && data.length <= 2 * 1024 * 1024 && ['image/jpeg', 'image/png'].includes(detectImageMediaType(data)) })
     } catch { /* Never reveal which other local paths exist. */ }
   }
-  for (const link of links.reverse()) body = body.slice(0, link.start) + (link.alt || '📎') + body.slice(link.end)
-  return { text: reviewText(rt, body), added: files.length - start }
+  for (const link of links.reverse()) {
+    const label = link.alt && !/[\\/]/.test(link.alt) ? link.alt : '📎'
+    body = body.slice(0, link.start) + label + body.slice(link.end)
+  }
+  return { text: reviewText(rt, body), added: files.length - start, blocked: links.length - recognized }
 }
 
 export async function readDelivery(rt, task, index) {

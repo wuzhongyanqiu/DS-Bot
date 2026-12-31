@@ -48,6 +48,7 @@ export function install(rt) {
         stopped: 'Stopped.',
         idle: 'Nothing is running.',
         stale: 'This card was already answered.',
+        staleFile: 'This file choice expired or was used. Send /files for current choices, or ask the Bot to list the files again.',
         incomplete: 'An attachment could not be read. No task started. Please resend a smaller file or image.',
         noFile: 'This file cannot be sent here; send it on the computer.',
         greeting: `Hello, I am ${values.name}.`,
@@ -71,6 +72,7 @@ export function install(rt) {
         stopped: '已停下。',
         idle: '现在没有在做的活。',
         stale: '这张卡已经答过了。',
+        staleFile: '这张文件卡已失效或已使用。请发「文件」查看当前列表，找不到时请让 Bot 重新列出原文件。',
         incomplete: '有附件读取失败，整条任务尚未提交。请检查附件或缩小后重发。',
         noFile: '这个文件发不过去，请在电脑上发。',
         greeting: `你好，我是 ${values.name}。`,
@@ -94,6 +96,7 @@ export function install(rt) {
         stopped: '已停下。',
         idle: '現在沒有在做的活。',
         stale: '這張卡已經答過了。',
+        staleFile: '這張檔案卡已失效或已使用。請傳送「文件」查看目前清單，找不到時請讓 Bot 重新列出原檔案。',
         incomplete: '有附件讀取失敗，整條任務尚未提交。請檢查附件或縮小後重傳。',
         noFile: '這個檔案傳不過去，請在電腦上傳。',
         greeting: `你好，我是 ${values.name}。`,
@@ -657,7 +660,7 @@ export function install(rt) {
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
     if (conn.platform === 'wecom' && data.startsWith('f:')) {
-      if (chat.kind === 'direct' && !reviews.pick(conn, action)) await sendCardReply(conn, chat, text('stale'))
+      if (chat.kind === 'direct' && !reviews.pick(conn, action)) await sendCardReply(conn, chat, text('staleFile'))
       return
     }
     // Button data is `<kind>:<id>:<choice>`; the id is everything between the

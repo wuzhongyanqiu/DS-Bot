@@ -73,7 +73,7 @@ async function readLinked(rt, scope, link) {
 
 // A private IM card refers to the exact public reply that issued it. A
 // matching path in an earlier session or another turn cannot authorize it.
-export async function readReplyLink(rt, botId, sessionId, seq, path) {
+export async function readReplyLink(rt, botId, sessionId, seq, path, root) {
   if (!Number.isSafeInteger(seq) || rt.chatOwners.get(sessionId) !== botId || rt.chatOf(botId) !== sessionId ||
     rt.isPrivate(botId) || rt.botOf(botId)?.isolation) throw missing()
   const page = await rt.ctx.sessionController.page({
@@ -83,8 +83,8 @@ export async function readReplyLink(rt, botId, sessionId, seq, path) {
   if (event?.type !== 'assistant/message') throw missing()
   for (const item of rt.displayItems(sessionId, [event])) {
     if (item.kind !== 'bot') continue
-    const link = chatLinks(item.text).find(found => resolve(found.path) === path)
-    if (link) return readLinked(rt, { botId }, link)
+    const link = chatLinks(item.text, { relative: !!root }).find(found => (root ? resolve(root, found.path) : resolve(found.path)) === path)
+    if (link) return readLinked(rt, { botId }, { ...link, path })
   }
   throw missing()
 }
