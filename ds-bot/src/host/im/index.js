@@ -41,6 +41,8 @@ export function install(rt) {
       en: {
         queryText: 'Please send your question as text.',
         queryFailed: 'I could not finish this query. Please try again later. For subscriptions, check your own list first.',
+        queryTimeout: 'This question timed out after 10 minutes in the queue. It will not run. Please ask again.',
+        queryFull: 'The question queue is full. This request was not submitted. Please try later.',
         requested: 'A connection request was sent to DS Bot; allow it in Settings → IM on the computer.',
         unbound: 'This IM bot is not bound to a Bot yet; pick one in DS Bot Settings → IM.',
         unboundGroup: 'This group is not bound yet; pick a group or a Bot for it in DS Bot Settings → IM.',
@@ -65,6 +67,8 @@ export function install(rt) {
       zh: {
         queryText: '请用文字说明你想查什么。',
         queryFailed: '暂时无法完成这次查询，请稍后重试。涉及订阅时，请先查看自己的订阅列表。',
+        queryTimeout: '这个问题排队已超过 10 分钟，已取消本次处理。需要的话请重新提问。',
+        queryFull: '当前排队问题太多，这条未提交。请稍后再问。',
         requested: '已向 DS Bot 发出连接请求，请在电脑上的 DS Bot 设置 → IM 里允许。',
         unbound: '这个 IM 机器人还没绑定 Bot，请在 DS Bot 设置 → IM 里选一个。',
         unboundGroup: '这个群还没绑定，请在 DS Bot 设置 → IM 里给它选一个群或 Bot。',
@@ -89,6 +93,8 @@ export function install(rt) {
       'zh-TW': {
         queryText: '請用文字說明你想查什麼。',
         queryFailed: '暫時無法完成這次查詢，請稍後重試。涉及訂閱時，請先查看自己的訂閱清單。',
+        queryTimeout: '這個問題排隊已超過 10 分鐘，已取消本次處理。需要的話請重新提問。',
+        queryFull: '目前排隊的問題太多，這條未提交。請稍後再問。',
         requested: '已向 DS Bot 發出連線請求，請在電腦上的 DS Bot 設定 → IM 裡允許。',
         unbound: '這個 IM 機器人還沒綁定 Bot，請在 DS Bot 設定 → IM 裡選一個。',
         unboundGroup: '這個群還沒綁定，請在 DS Bot 設定 → IM 裡給它選一個群或 Bot。',
@@ -437,7 +443,7 @@ export function install(rt) {
     }
   }
   const sendText = (conn, chat, body, buttons, after) => enqueue(conn, chat.key, { chat, text: body, buttons, after })
-  const queries = createGroupQueries(rt, connections, sendText, text)
+  const queries = createGroupQueries(rt, connections, (conn, chat, body, valid) => enqueue(conn, chat.key, { chat, text: body, valid }), text)
   rt.groupQueries = queries
   const sendTo = (conn, chatKey, chat, body, buttons, after) => enqueue(conn, chatKey, { chat, text: body, buttons, after })
 
@@ -877,6 +883,7 @@ export function install(rt) {
   }
   const stop = async (id) => {
     reviews.remove(id)
+    queries.remove(id)
     const runner = runners.get(id)
     runners.delete(id)
     if (runner?.typing !== undefined) clearInterval(runner.typing)

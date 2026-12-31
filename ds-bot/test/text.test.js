@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clip, createClock, escapeRegExp, estimateTokens, excerpt, isColor, normalize, splitRef, textOf, unquote } from '../src/host/text.js'
+import { clip, contextExcerpt, createClock, escapeRegExp, estimateTokens, excerpt, isColor, normalize, splitRef, textOf, unquote } from '../src/host/text.js'
+
+test('context excerpts retain both ends without breaking surrogate pairs', () => {
+  assert.equal(contextExcerpt('short', 5), 'short')
+  const text = 'A' + '🙂'.repeat(80) + 'Z'
+  for (let max = 8; max < 90; max++) {
+    const value = contextExcerpt(text, max)
+    assert.ok(value.length <= max && value.isWellFormed())
+    assert.match(value, /^A[\s\S]*\[…\][\s\S]*Z$/)
+  }
+})
 
 test('textOf joins the text blocks only', () => {
   assert.equal(textOf([{ type: 'text', text: ' a ' }, { type: 'image' }, { type: 'text', text: 'b' }, { type: 'text', text: 3 }]), 'a \nb')

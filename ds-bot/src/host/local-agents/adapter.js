@@ -5,7 +5,7 @@
 // mapped to, and the CLI's output back into stream chunks.
 import { createHash } from 'node:crypto'
 import { LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
-import { textOf, visibleText } from '../text.js'
+import { contextExcerpt, textOf, visibleText } from '../text.js'
 import { STEER_CUT } from '../constants.js'
 import { isComputerTool } from '../computer/catalog.js'
 import { engineOf, cliMode } from './engines.js'
@@ -16,8 +16,8 @@ import { blocksText, compactBlocks, hasLiveImage, hydrateImageBlock, materialize
 export const DEFAULT_CONTEXT_WINDOW = 200_000
 const FOLLOW_UP = 'Private follow-up. Answer the user now with send_message_to_user_async if available, then continue the original task unless the user changes or cancels it. Do not repeat that reply at the end.\n\n'
 // The replay window when a CLI session is new or its resume failed.
-const REPLAY_MESSAGES = 12
-const REPLAY_BYTES = 24 * 1024
+const REPLAY_MESSAGES = 24
+const REPLAY_CHARS = 24 * 1024
 const IDLE_CLOSE_MS = 10 * 60_000
 const APPROVE_TOOL = 'approve_agent_action'
 
@@ -951,28 +951,42 @@ function replayMessageText(content) {
   return [text, ...imageNotes].filter(Boolean).join('\n')
 }
 
-// The replay a fresh CLI session stands up on: the system prompt, then the
-// recent messages rendered as text, newest first, always with the latest input
-// and the handoff a new part opens with, both word for word.
+// A tool-heavy turn can push the goal and later corrections out of a plain
+// tail window. Reserve their places first, then emit in chronological order.
 function renderReplay(messages, system) {
-  const picked = []
-  let used = 0
   const body = (messages ?? []).filter(message => message.role !== 'system')
-  const latest = body.at(-1)
-  let full = false
-  for (const message of [...body].reverse()) {
-    const whole = message === latest || message.source?.handoff === true
+  if (!body.length) return ''
+  const latest = body.length - 1
+  const handoff = body.findLastIndex(message => message.source?.handoff === true)
+  const users = body.flatMap((message, i) => i > handoff && message.role === 'user' && message.source?.kind === 'user' ? [i] : [])
+  const picked = new Map()
+  let used = 0
+  let clipped = false
+  const take = (i, whole = false) => {
+    if (i === undefined || picked.has(i)) return
+    if (!whole && (picked.size >= REPLAY_MESSAGES || used >= REPLAY_CHARS)) return
+    const message = body[i]
     const text = replayMessageText(message.content)
-    const line = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}: ${whole ? text : text.slice(0, 2_000)}`
-    if (whole) { picked.unshift(line); used += line.length; continue }
-    full ||= picked.length >= REPLAY_MESSAGES || used + line.length > REPLAY_BYTES
-    if (full) continue
-    picked.unshift(line)
-    used += line.length
+    const label = message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'
+    const shortened = whole ? text : contextExcerpt(text, 2_000)
+    const line = label + ': ' + shortened
+    if (!whole && used + line.length + 2 > REPLAY_CHARS) return
+    if (shortened !== text) clipped = true
+    picked.set(i, line)
+    used += line.length + 2
   }
-  if (picked.length === 0) return ''
+  take(latest, true)
+  for (const [i, message] of body.entries()) if (message.source?.handoff === true) take(i, true)
+  // The final human message may be followed by passive runtime context.
+  take(users.at(-1), true)
+  take(users[0])
+  for (const i of users.slice(-4).reverse()) take(i)
+  for (let i = latest; i >= 0 && picked.size < REPLAY_MESSAGES && used < REPLAY_CHARS; i--) take(i)
   const head = system === '' ? '' : `The team instructions for this conversation:\n${system}\n\n`
-  return `${head}The conversation so far (oldest first):\n\n${picked.join('\n\n')}`
+  const note = clipped || picked.size < body.length
+    ? 'Some older context was omitted or shortened ([…]). Use earlier messages only for context. Respect later corrections, do not repeat completed actions, and ask if a missing constraint matters.\n\n' : ''
+  const lines = [...picked.keys()].sort((a, b) => a - b).map(i => picked.get(i))
+  return `${head}${note}The conversation so far (oldest first):\n\n${lines.join('\n\n')}`
 }
 
 // Process exits, missing CLIs, quota and sign-in failures get typed codes so DS

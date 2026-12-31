@@ -137,3 +137,33 @@ test('a follow-up during ACP startup supersedes the cancelled prompt', async t =
   assert.equal(await ask(adapter, [first, user('follow', 'new direction')]), 'stop')
   assert.equal(prompts.at(-1), 'new direction')
 })
+
+for (const provider of ['local-agy-cli', 'local-codex-cli']) {
+  test(provider + ' preserves goals, trailing constraints and corrections across long tool history', async t => {
+    const { adapter, prompts } = setup(t, { route: provider, cliSessionId: 'lost', handedId: 'old' })
+    const tool = i => ({ id: 'log-' + i, toolCallId: 'local-' + i, role: 'tool', content: [{ type: 'text', text: 'output'.repeat(600) }] })
+    const original = user('old', 'original goal ' + '甲'.repeat(3500) + ' original limit')
+    const latest = 'newest ' + '乙'.repeat(2900) + ' final detail'
+    const history = [original, user('change', 'new scope'), ...Array.from({ length: 40 }, (_, i) => tool(i)), user('last', latest)]
+    assert.equal(await ask(adapter, history, { provider }), 'stop')
+    assert.match(prompts[0], /context was omitted[\s\S]*original goal[\s\S]*original limit[\s\S]*new scope[\s\S]*local-39[\s\S]*newest/)
+    assert.ok(prompts[0].endsWith(latest))
+    assert.ok(prompts[0].length < 25 * 1024)
+  })
+}
+
+test('explicit handoffs and the latest request stay verbatim in front of passive metadata', async t => {
+  const provider = 'local-codex-cli'
+  const { adapter, prompts } = setup(t, { route: provider, cliSessionId: 'lost', handedId: 'old' })
+  const handoff = 'handoff ' + '甲'.repeat(4200) + ' pending'
+  const newest = 'start ' + '乙'.repeat(2800) + ' end'
+  const history = [
+    { ...user('old', handoff), source: { kind: 'bot', handoff: true } },
+    ...Array.from({ length: 30 }, (_, i) => user('i' + i, 'ordinary ' + i)),
+    user('latest', newest), { ...user('time', 'time note'), source: { kind: 'time-context' } },
+  ]
+  assert.equal(await ask(adapter, history, { provider }), 'stop')
+  assert.ok(prompts[0].includes(handoff))
+  assert.ok(prompts[0].includes(newest))
+  assert.ok(prompts[0].endsWith('time note'))
+})

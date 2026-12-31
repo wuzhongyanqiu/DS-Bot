@@ -1460,3 +1460,99 @@ test('relative desktop choices never authorize traversal, nested projects or ano
   assert.equal(s.deliveries().length, 0)
   assert.equal(s.prompts.length, 0)
 })
+
+async function pairedQueries(t) {
+  const seed = TEAM()
+  seed.rooms = {}
+  Object.assign(seed.bots.b, { model: 'local-codex-cli/fake', private: true, permission: 'read-only', workDir: tmpdir() })
+  const s = await start({ platform: 'wecom', seed })
+  t.after(s.stop)
+  const api = s.rt.imEndpoint
+  const { id } = await api('im-add', { platform: 'wecom', botId: 'b', fields: FIELDS.wecom })
+  await api('im-update', { id, groupQuery: true })
+  await gm(s, 'owner', 'pair')
+  await api('im-pair', { id, senderId: 'owner', allow: true, groupQuery: true, chatKey: 'g1', title: 'Team' })
+  s.fake.sent.length = 0
+  const claim = (n = -1) => s.emitEvent('b', 'user/message', { source: { kind: 'user', rpcId: s.prompts.at(n).requestId } })
+  const take = () => s.rt.groupQueries.take('b')
+  const ask = async (text, sender = 'one') => { await gm(s, sender, text); claim(); return take()[0] }
+  return { ...s, id, claim, take, ask }
+}
+
+test('group follow-ups read the preceding answer at execution, with bounded per-member context and expiry', async t => {
+  const s = await pairedQueries(t)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  await gm(s, 'one', 'question one')
+  await gm(s, 'one', 'follow up')
+  await gm(s, 'two', 'another member')
+  for (const n of [0, 1, 2]) s.claim(n)
+  const [first, second, other] = s.take()
+  await first.publish('opening' + '文'.repeat(1900) + 'essential tail')
+  await first.publish('duplicate')
+  assert.equal(s.fake.sent.length, 1)
+  assert.equal(second.previous[0], 'question one')
+  assert.ok(second.previous[1].length <= 1200)
+  assert.match(second.previous[1], /^opening[\s\S]*\[…\][\s\S]*essential tail$/)
+  assert.equal(other.previous, undefined)
+  assert.equal(other.earlier, undefined)
+  await second.publish('answer two')
+  const third = await s.ask('resume')
+  assert.deepEqual(third.previous, ['follow up', 'answer two'])
+  assert.deepEqual(third.earlier, [second.previous])
+  await third.publish('answer three')
+  const fourth = await s.ask('again')
+  await fourth.publish('answer four')
+  const fifth = await s.ask('last')
+  assert.equal(fifth.earlier.length, 2)
+  assert.ok(!JSON.stringify(fifth.earlier).includes('question one'))
+  now += 900_001
+  const fresh = await s.ask('after timeout')
+  assert.equal(fresh.previous, undefined)
+  assert.equal(fresh.earlier, undefined)
+})
+
+test('a query timeout notifies its group once, never runs late or posts after revocation', async t => {
+  const s = await pairedQueries(t)
+  const timers = []
+  const timer = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms !== 600_000) return timer(fn, ms, ...args)
+    timers.push(fn)
+    return { unref() {} }
+  })
+  await gm(s, 'one', 'private fixture text')
+  timers[0]()
+  timers[0]()
+  s.claim()
+  assert.deepEqual(s.take(), [])
+  await s.flush()
+  assert.equal(s.fake.sent.length, 1)
+  assert.match(s.fake.sent[0].text, /10/)
+  assert.doesNotMatch(s.fake.sent[0].text, /private fixture|one/)
+  assert.equal(s.fake.sent[0].chat.key, 'g1')
+  const claimed = await s.ask('claimed')
+  timers[1]()
+  await claimed.publish('answer')
+  assert.equal(s.fake.sent.length, 2)
+  await gm(s, 'one', 'revoked')
+  await s.rt.imEndpoint('im-update', { id: s.id, enabled: false })
+  timers[2]()
+  await s.flush()
+  assert.equal(s.fake.sent.length, 2)
+  assert.equal(claimed.active(), false)
+  await s.rt.imEndpoint('im-update', { id: s.id, enabled: true })
+  assert.equal(claimed.active(), false)
+  assert.equal((await s.ask('reconnected')).previous, undefined)
+})
+
+test('rejected group prompts never leave a live ticket or expose the underlying error', async t => {
+  const s = await pairedQueries(t)
+  let request
+  s.rt.sendUser = async input => { request = input.requestId; throw new Error('private upstream reason') }
+  await gm(s, 'one', 'help')
+  s.emitEvent('b', 'user/message', { source: { kind: 'user', rpcId: request } })
+  assert.deepEqual(s.take(), [])
+  assert.equal(s.fake.sent.length, 1)
+  assert.doesNotMatch(s.fake.sent[0].text, /private upstream reason/)
+})

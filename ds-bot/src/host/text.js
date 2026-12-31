@@ -46,6 +46,18 @@ export const clip = (text, max, rest) => (text.length > max ? `${text.slice(0, m
 // The first `max` UTF-16 units of a text, never half of a character.
 export const headOf = (text, max) => (text.length <= max ? text : text.slice(0, /[\uD800-\uDBFF]/.test(text[max - 1]) ? max - 1 : max))
 
+// An instruction or decision often ends a long message. Mark the missing
+// middle and keep both ends without splitting a UTF-16 surrogate pair.
+export const contextExcerpt = (text, max) => {
+  if (text.length <= max) return text
+  const gap = '\n[…]\n'
+  if (max <= gap.length + 2) return headOf(text, max)
+  const size = max - gap.length
+  const start = text.length - Math.floor(size / 2)
+  const tail = text.slice(/[\uDC00-\uDFFF]/.test(text[start]) ? start + 1 : start)
+  return headOf(text, Math.ceil(size / 2)) + gap + tail
+}
+
 export const createClock = (timeZone) => {
   const clockFormat = new Intl.DateTimeFormat('en-CA', {
     ...(timeZone ? { timeZone } : {}),
