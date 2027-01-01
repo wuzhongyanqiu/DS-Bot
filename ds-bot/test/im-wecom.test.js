@@ -1794,3 +1794,61 @@ test('WeCom ignores overflowing timeouts instead of truncating them to one milli
   assert.equal(statuses.at(-1), 'ready')
   await handle.send({ key: 'u1' }, { text: 'ok' })
 })
+
+test('WeCom retries only the missing chunks per bot and chat when reusing a message', async (t) => {
+  const packets = []
+  const fake = await fakeWsServer({
+    onSocket(ws) {
+      let bot
+      ws.on('message', raw => {
+        const { cmd, headers, body } = JSON.parse(raw)
+        if (cmd === 'aibot_subscribe') bot = body.bot_id
+        if (cmd === 'aibot_send_msg') packets.push([bot, body.chatid, body.markdown.content])
+        ws.send(JSON.stringify({ headers, errcode: packets.length === 2 ? 45009 : 0 }))
+      })
+    },
+  })
+  const ready = new Set()
+  const connect = botId => wecom.connect({ ...FIELDS, botId }, env(fake), {
+    onStatus: s => { if (s.state === 'ready') ready.add(botId) },
+  })
+  const a = connect('a')
+  const b = connect('b')
+  t.after(() => { a.stop(); b.stop(); fake.close() })
+  assert.ok(await until(() => ready.size === 2))
+  const message = { text: 'x'.repeat(4000) + 'last' }
+  const chunks = chunkMarkdown(message.text, 4000)
+  assert.equal(chunks.length, 2)
+  await assert.rejects(a.send({ key: 'u1' }, message), /refused/)
+  await a.send({ key: 'group' }, message)
+  await b.send({ key: 'u1' }, message)
+  await a.send({ key: 'u1' }, message)
+  assert.deepEqual(packets, [
+    ['a', 'u1', chunks[0]], ['a', 'u1', chunks[1]],
+    ['a', 'group', chunks[0]], ['a', 'group', chunks[1]],
+    ['b', 'u1', chunks[0]], ['b', 'u1', chunks[1]],
+    ['a', 'u1', chunks[1]],
+  ])
+})
+
+test('WeCom keeps the last confirmed message id when later passive receipts omit it', async (t) => {
+  let count = 0
+  const fake = await fakeWecom({ respondReply: () => ++count === 1
+    ? { errcode: 0, body: { msgid: 'confirmed' } }
+    : { errcode: 0 } })
+  const messages = []
+  let ready = false
+  const handle = wecom.connect(FIELDS, env(fake), {
+    onStatus: s => { ready = s.state === 'ready' },
+    onMessage: msg => messages.push(msg),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.ok(await until(() => ready))
+  fake.push(fake.sockets[0], { cmd: 'aibot_msg_callback', headers: { req_id: 'req' }, body: {
+    msgid: 'm1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' },
+  } })
+  assert.ok(await until(() => messages.length === 1))
+  const sent = await handle.send({ key: 'u1' }, { text: 'x'.repeat(4001) })
+  assert.equal(count, 2)
+  assert.equal(sent.messageId, 'confirmed')
+})

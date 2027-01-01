@@ -622,7 +622,7 @@ export default {
             return { retry: true }
           }
           const result = await request('aibot_respond_msg', body, reqId, { retireOnAmbiguous: true })
-          return { retry: false, messageId: result?.msgid !== undefined ? String(result.msgid) : undefined }
+          return { retry: false, messageId: result?.msgid !== undefined && result.msgid !== null ? String(result.msgid) : previousMessageId }
         })
         if (!outcome.retry) return outcome.messageId
       }
@@ -665,7 +665,12 @@ export default {
         const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
         // The core retries the same message object when a chunk fails, so the
         // chunks already out must not go again — the chat would read them twice.
-        const done = delivered.get(message)?.text === String(text ?? '') ? delivered.get(message) : undefined
+        // A shared message can be in flight to several destinations at once.
+        const target = JSON.stringify([botId, chat.key])
+        let progress = delivered.get(message)
+        if (!progress) delivered.set(message, progress = new Map())
+        const previous = progress.get(target)
+        const done = previous?.text === String(text ?? '') ? previous : undefined
         let count = done?.count ?? 0
         let messageId = done?.messageId
         for (const [index, chunk] of chunks.entries()) {
@@ -677,7 +682,7 @@ export default {
           // inside the socket session that issued it, and never after a timeout.
           messageId = await sendChunk(chat.key, body, messageId, message.valid)
           count += 1
-          delivered.set(message, { text: String(text ?? ''), count, messageId })
+          progress.set(target, { text: String(text ?? ''), count, messageId })
         }
         // The full question and numbered choices always arrive as readable
         // Markdown. A failed optional card must never replay that text.
@@ -692,7 +697,7 @@ export default {
           try { messageId = await sendChunk(chat.key, { msgtype: 'template_card', template_card: card }, messageId, message.valid) }
           catch { env.log?.warn?.('ds-bot im: WeCom choice card unavailable, use the numbered message') }
         }
-        delivered.delete(message)
+        progress.delete(target)
         return { messageId }
       },
       stop: () => {
