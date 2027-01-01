@@ -1724,3 +1724,73 @@ test('WeCom sends the full numbered question with the vote and accepts exactly o
   assert.ok(await until(() => actions.length > 0))
   assert.deepEqual(actions.map(action => action.data), ['q:1:1'])
 })
+
+test('WeCom check ignores invalid frames and unrelated receipts before the subscription closes', async (t) => {
+  const fake = await fakeWsServer({
+    onSocket(ws) {
+      ws.on('message', () => {
+        ws.send('null')
+        ws.send(JSON.stringify({ headers: { req_id: 'other' }, errcode: 0 }))
+        ws.close()
+      })
+    },
+  })
+  t.after(() => fake.close())
+  await assert.rejects(wecom.check(FIELDS, env(fake)), /closed before answering/)
+})
+
+test('WeCom ignores malformed frames and unrelated receipts but reports confirmed sends', async (t) => {
+  const fake = await fakeWecom()
+  const statuses = []
+  const handle = wecom.connect(FIELDS, env(fake), { onStatus: s => statuses.push(s.state) })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.ok(await until(() => statuses.includes('ready')))
+  for (const junk of [null, [], false, { headers: { req_id: 'stale' }, errcode: 0 }]) fake.push(fake.sockets[0], junk)
+  await handle.send({ key: 'u1' }, { text: 'first' })
+  assert.deepEqual(statuses, ['connecting', 'ready', 'ready'])
+})
+
+test('WeCom disconnected_event releases written replies and reconnects without reusing the old callback', async (t) => {
+  const fake = await fakeWecom({ respondReply: () => undefined })
+  const statuses = []
+  const messages = []
+  const handle = wecom.connect(FIELDS, env(fake), {
+    onStatus: s => statuses.push(s.state),
+    onMessage: msg => messages.push(msg),
+    onAction: () => assert.fail('disconnect is not a vote'),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.ok(await until(() => statuses.includes('ready')))
+  const ws = fake.sockets[0]
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'old' }, body: {
+    msgid: 'm1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' },
+  } })
+  assert.ok(await until(() => messages.length === 1))
+  const pending = handle.send({ key: 'u1' }, { text: 'written' }).catch(error => error)
+  assert.ok(await until(() => fake.packets.some(p => p.cmd === 'aibot_respond_msg')))
+  fake.push(ws, { cmd: 'aibot_event_callback', body: { event: { event_type: 'disconnected_event' } } })
+  assert.ok(await until(() => statuses.includes('error'), 20))
+  assert.equal((await pending).written, true)
+  await assert.rejects(handle.send({ key: 'u1' }, { text: 'unsent' }), e => !e.written && !e.unknown && !e.permanent)
+  assert.ok(await until(() => statuses.filter(s => s === 'ready').length === 2, 120))
+  await handle.send({ key: 'u1' }, { text: 'new session' })
+  assert.deepEqual(fake.packets.filter(p => p.cmd !== 'aibot_subscribe').map(p => p.cmd), ['aibot_respond_msg', 'aibot_send_msg'])
+})
+
+test('WeCom ignores overflowing timeouts instead of truncating them to one millisecond', async (t) => {
+  const fake = await fakeWsServer({
+    onSocket(ws) {
+      ws.on('message', raw => {
+        const { headers } = JSON.parse(raw)
+        setTimeout(() => ws.send(JSON.stringify({ headers, errcode: 0 })), 30)
+      })
+    },
+  })
+  const statuses = []
+  const config = { gateway: fake.url, subscribeTimeoutMs: 2 ** 31, sendTimeoutMs: 'Infinity' }
+  const handle = wecom.connect(FIELDS, { ...env(fake), config }, { onStatus: s => statuses.push(s.state) })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.ok(await until(() => statuses.length > 1))
+  assert.equal(statuses.at(-1), 'ready')
+  await handle.send({ key: 'u1' }, { text: 'ok' })
+})

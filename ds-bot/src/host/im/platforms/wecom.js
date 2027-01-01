@@ -17,7 +17,7 @@ import { retryDelay } from './retry.js'
 // there is no injected-socket path to preserve. `ws` also carries terminate(),
 // without which a blackholed gateway's close frame never finishes and every
 // reconnect would leave one more TCP socket open forever.
-import { loadWs, terminateSocket } from './socket.js'
+import { boundPeerClose, loadWs, terminateSocket } from './socket.js'
 
 const WSS = 'wss://openws.work.weixin.qq.com'
 const TEXT_LIMIT = 4000
@@ -64,6 +64,17 @@ const socketError = (error) => {
   return code !== undefined && !message.includes(code) ? `${message} (${code})` : message
 }
 
+const parsePacket = data => {
+  let packet
+  try { packet = JSON.parse(String(data)) } catch { return }
+  if (packet !== null && typeof packet === 'object' && !Array.isArray(packet)) return packet
+}
+
+const timerMs = (raw, fallback, min = 1) => {
+  const value = typeof raw === 'number' || typeof raw === 'string' ? Number(raw) : NaN
+  return Number.isFinite(value) && value >= min && value <= MAX_TIMER_MS ? value : fallback
+}
+
 export default {
   id: 'wecom',
 
@@ -94,14 +105,13 @@ export default {
         socket.send(JSON.stringify({ cmd: 'aibot_subscribe', headers: { req_id: 'check-1' }, body: { secret, bot_id: botId } }))
       })
       socket.on('message', (data) => {
-        let packet
-        try { packet = JSON.parse(String(data)) } catch { return }
-        if (packet.errcode === undefined) return
+        const packet = parsePacket(data)
+        if (packet?.headers?.req_id !== 'check-1' || packet.errcode === undefined) return
         if (packet.errcode === 0) finish(undefined, { id: botId, name: botId })
         else finish(new Error(String(packet.errmsg ?? `WeCom answered ${packet.errcode}`)))
       })
       socket.on('error', error => finish(new Error(`WeCom could not connect: ${socketError(error)}`)))
-      socket.on('close', () => {})
+      socket.on('close', () => finish(new Error('WeCom closed before answering the subscription')))
     })
   },
 
@@ -117,17 +127,9 @@ export default {
     let fatalAuth = false
     let pingTimer
     let subscribeTimer
-    const subscribeTimeoutMs = Number(env.config?.subscribeTimeoutMs) > 0 ? Number(env.config.subscribeTimeoutMs) : SUBSCRIBE_TIMEOUT_MS
-    const sendTimeoutMs = Number(env.config?.sendTimeoutMs) > 0 ? Number(env.config.sendTimeoutMs) : SEND_TIMEOUT_MS
-    const rawHeartbeatInterval = env.config?.heartbeatIntervalMs
-    const parsedHeartbeatInterval = typeof rawHeartbeatInterval === 'number' || (typeof rawHeartbeatInterval === 'string' && rawHeartbeatInterval.trim() !== '')
-      ? Number(rawHeartbeatInterval)
-      : NaN
-    const heartbeatIntervalMs = Number.isFinite(parsedHeartbeatInterval)
-      && parsedHeartbeatInterval >= MIN_HEARTBEAT_INTERVAL_MS
-      && parsedHeartbeatInterval <= MAX_TIMER_MS
-      ? parsedHeartbeatInterval
-      : HEARTBEAT_INTERVAL_MS
+    const subscribeTimeoutMs = timerMs(env.config?.subscribeTimeoutMs, SUBSCRIBE_TIMEOUT_MS)
+    const sendTimeoutMs = timerMs(env.config?.sendTimeoutMs, SEND_TIMEOUT_MS)
+    const heartbeatIntervalMs = timerMs(env.config?.heartbeatIntervalMs, HEARTBEAT_INTERVAL_MS, MIN_HEARTBEAT_INTERVAL_MS)
     // Pings carry a per-connection random namespace (`ping-<nonce>-<n>`) so
     // their receipts never collide with outbound `r<n>` sends or server-issued
     // passive callback req_ids, and late/out-of-order ping receipts stay inside
@@ -431,6 +433,7 @@ export default {
         if (stopped || generation !== gen) return
         next = new WebSocket(socketUrl(env))
         socket = next
+        boundPeerClose(next)
       } catch (error) {
         if (stopped || generation !== gen) return
         fail(`WeCom could not open a socket: ${socketError(error)}`)
@@ -454,8 +457,8 @@ export default {
       })
       next.on('message', (data) => {
         if (stopped || generation !== gen || socket !== next) return
-        let packet
-        try { packet = JSON.parse(String(data)) } catch { return }
+        const packet = parsePacket(data)
+        if (packet === undefined || next.readyState !== 1) return
         if (packet.errcode !== undefined) {
           // A ping receipt is heartbeat bookkeeping only: it settles no send and
           // changes no status. Match only our per-connection ping namespace and
@@ -514,15 +517,13 @@ export default {
             // not at socket creation, so every ping has a full interval to come
             // back and none is judged before the session exists.
             startHeartbeat(gen, next)
+          } else if (!subscribed || held === undefined) {
+            return
           }
-          // Never report ready before the current socket's aibot_subscribe receipt
-          // succeeds — otherwise heartbeats/unrelated errcode:0 frames mask a dead
-          // subscription while transmit() rejects every outbound reply.
-          if (subscribed) {
-            reconnectAttempt = 0
-            lastError = undefined
-            handlers.onStatus({ state: 'ready', account: { id: botId, name: botId } })
-          }
+          // A confirmed send clears the core's delivery error. Stray receipts cannot.
+          reconnectAttempt = 0
+          lastError = undefined
+          handlers.onStatus({ state: 'ready', account: { id: botId, name: botId } })
           return
         }
         if (packet.cmd === 'aibot_msg_callback') {
@@ -543,6 +544,17 @@ export default {
             .catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
         } else if (packet.cmd === 'aibot_event_callback') {
           const body = packet.body ?? {}
+          if ((body.event?.eventtype ?? body.event?.event_type ?? body.event_type) === 'disconnected_event') {
+            // A replacement client can displace us while the transport is still open.
+            subscribed = false
+            stopHeartbeat()
+            clearSessionReqIds()
+            rejectPending(new Error('WeCom disconnected before send was acknowledged'))
+            reconnectAttempt = Math.max(reconnectAttempt, 3)
+            fail('WeCom disconnected this session. Reconnecting.')
+            terminateSocket(next, 4000, 'disconnected_event')
+            return
+          }
           const key = chatKeyOf(body, body.event?.template_card_event ?? body.template_card_event ?? body.event ?? {})
           const task = () => onEvent(packet.headers, body)
           void (key === '' ? task() : inboundOrder(key, task))
