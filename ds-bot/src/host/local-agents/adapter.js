@@ -526,7 +526,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     let promptBlocks = []
     if (replay) {
       if (hasActionableReplay) {
-        const replayText = renderReplay(messages, system)
+        const replayText = renderReplay(messages, system, messages[at])
         const replayImages = await collectReplayImages(messages, this.deps.readImage, imageOpts)
         promptBlocks = compactBlocks([
           ...(replayText !== '' ? [{ type: 'text', text: replayText }] : []),
@@ -953,7 +953,7 @@ function replayMessageText(content) {
 
 // A tool-heavy turn can push the goal and later corrections out of a plain
 // tail window. Reserve their places first, then emit in chronological order.
-function renderReplay(messages, system) {
+function renderReplay(messages, system, handed) {
   const body = (messages ?? []).filter(message => message.role !== 'system')
   if (!body.length) return ''
   const latest = body.length - 1
@@ -977,6 +977,13 @@ function renderReplay(messages, system) {
   }
   take(latest, true)
   for (const [i, message] of body.entries()) if (message.source?.handoff === true) take(i, true)
+  // The clock or a skills snapshot can come after a due task. Reserve unread
+  // reminders verbatim: clipping the JSON can also remove its safety limits.
+  // Leave handled reminders in ordinary, bounded history.
+  const boundary = body.findLastIndex(message => message === handed || message.role === 'assistant' || message.role === 'tool')
+  for (let i = Math.max(handoff, boundary) + 1; i <= latest; i++) {
+    if (body[i].role === 'user' && body[i].source?.kind === 'schedule') take(i, true)
+  }
   // The final human message may be followed by passive runtime context.
   take(users.at(-1), true)
   take(users[0])

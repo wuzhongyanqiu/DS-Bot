@@ -167,3 +167,68 @@ test('explicit handoffs and the latest request stay verbatim in front of passive
   assert.ok(prompts[0].includes(newest))
   assert.ok(prompts[0].endsWith('time note'))
 })
+
+const reminder = (id, text) => ({
+  ...user(id, '[SCHEDULE REMINDER BATCH]\nreminders_json: ' + JSON.stringify([
+    { schedule_id: id, reminder_prompt: text },
+  ])),
+  source: { kind: 'schedule' },
+})
+const largeHandoff = () => ({
+  ...user('part', 'history '.repeat(4050) + 'Wait for the next message.'),
+  source: { kind: 'bot', handoff: true },
+})
+const clockNote = () => ({ ...user('clock', 'time note'), source: { kind: 'time-context', form: 'snapshot' } })
+
+for (const provider of ['local-codex-cli', 'local-agy-cli']) {
+  for (const scenario of ['cold start', 'failed resume']) {
+    test(provider + ' keeps the full pending schedule on ' + scenario + ' after an oversized handoff', async t => {
+      const record = scenario === 'cold start' ? undefined : { route: provider, cliSessionId: 'lost', handedId: 'done' }
+      const { adapter, prompts } = setup(t, record)
+      const current = reminder('today', 'Compile both drafts. ' + '文'.repeat(2400) + ' Never publish.')
+      const history = [
+        largeHandoff(), reminder('yesterday', 'completed previously'),
+        { ...user('done', 'already handled'), role: 'assistant' },
+        current,
+        { ...user('startup', 'runtime note'), source: { kind: 'runtime-context' } },
+        { ...user('skills', 'metadata '.repeat(900)), source: { kind: 'skill-catalog' } },
+        clockNote(),
+      ]
+      assert.equal(await ask(adapter, history, { provider }), 'stop')
+      assert.equal(prompts[0].split(current.content[0].text).length, 2)
+      assert.ok(prompts[0].indexOf('Wait for the next message.') < prompts[0].indexOf('Compile both drafts.'))
+      assert.ok(prompts[0].endsWith('time note'))
+      assert.doesNotMatch(prompts[0], /completed previously/)
+      await ask(adapter, history, { provider })
+      assert.equal(prompts.length, 1)
+      await ask(adapter, [...history, user('next', 'check status')], { provider })
+      assert.equal(prompts[1], 'check status')
+    })
+  }
+}
+
+test('a pending schedule stays intact with a later user correction and no handoff', async t => {
+  const { adapter, prompts } = setup(t)
+  const first = reminder('batchA', 'first ' + 'x'.repeat(2500) + ' final guard')
+  const next = reminder('batchB', 'second ' + 'y'.repeat(2500) + ' second guard')
+  await ask(adapter, [first, next, user('u', 'keep both private'), clockNote()], { provider: 'local-codex-cli' })
+  for (const entry of [first, next]) assert.equal(prompts[0].split(entry.content[0].text).length, 2)
+  assert.match(prompts[0], /final guard[\s\S]*second guard[\s\S]*keep both private[\s\S]*time note/)
+})
+
+test('no old schedule is pinned on an unrelated request after a tool response', async t => {
+  const { adapter, prompts } = setup(t)
+  await ask(adapter, [largeHandoff(), reminder('old', 'previous work'),
+    { ...user('tool', 'complete'), role: 'tool' }, user('later', 'unrelated request'), clockNote()])
+  assert.doesNotMatch(prompts[0], /previous work/)
+  assert.match(prompts[0], /unrelated request/)
+})
+
+test('a resume failure does not promote a schedule before the delivery marker', async t => {
+  const provider = 'local-codex-cli'
+  const { adapter, prompts } = setup(t, { route: provider, cliSessionId: 'lost', handedId: 'clock' })
+  await ask(adapter, [largeHandoff(), reminder('prior', 'previous reminder'), clockNote(),
+    reminder('current', 'current reminder'), user('next', 'stay private')], { provider })
+  assert.doesNotMatch(prompts[0], /previous reminder/)
+  assert.match(prompts[0], /current reminder[\s\S]*stay private/)
+})
