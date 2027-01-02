@@ -11,6 +11,7 @@ import { createChatQueue, detectImageMediaType, fetchTimeoutOf, fetchWithDeadlin
 import { retryDelay, retryWait } from './retry.js'
 
 const TEXT_LIMIT = 4000
+const botInfo = me => me?.bot ?? me?.data?.bot ?? me?.data ?? me
 
 const apiBase = (env, fields) => String(env.config?.api ?? (fields.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn')).replace(/\/+$/, '')
 
@@ -126,7 +127,7 @@ export default {
   async check(fields, env) {
     const { token } = await tenantToken(fields, env)
     const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET' })
-    const bot = me?.bot ?? me
+    const bot = botInfo(me)
     return { account: { id: String(bot?.open_id ?? bot?.app_id ?? fields.appId), name: bot?.app_name ?? String(fields.appId) } }
   },
 
@@ -142,6 +143,8 @@ export default {
     let cached
     let refreshing
     let botOpenId = ''
+    let identifying
+    const chatKinds = new Map()
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
 
@@ -170,16 +173,38 @@ export default {
       payloadType: 'json',
     }))
 
+    const identify = async () => {
+      identifying ??= rest('/open-apis/bot/v3/info', { method: 'GET' })
+        .then(me => { botOpenId = String(botInfo(me)?.open_id ?? '') })
+        .catch(() => {}) // Direct chat remains available. Retry on the next group mention.
+        .finally(() => { identifying = undefined })
+      await identifying
+    }
+
     const inOrder = createChatQueue()
     const dispatch = async (type, payload) => {
       if (stopped) return
       if (type === 'event' && payload.header?.event_type === 'im.message.receive_v1') {
         const event = payload.event ?? {}
         const message = event.message ?? {}
+        if (message.message_type === 'system') return
         const direct = message.chat_type === 'p2p'
-        const mentioned = !direct && (message.mentions ?? []).some(m => m.id?.open_id === botOpenId || m.key === `@_user_${1}`)
-        const content = safeJson(message.content)
-        const text = String(content.text ?? '').replace(/@_user_\d+/g, '').trim()
+        const chatId = String(message.chat_id ?? '')
+        const kind = direct ? 'direct' : 'group'
+        if (chatId) {
+          chatKinds.delete(chatId)
+          chatKinds.set(chatId, kind)
+          if (chatKinds.size > 500) chatKinds.delete(chatKinds.keys().next().value)
+        }
+        const mentions = Array.isArray(message.mentions) ? message.mentions : []
+        if (!direct && !botOpenId && mentions.length) await identify()
+        if (stopped) return
+        // Placeholder numbers only identify positions in this message.
+        const isBot = m => botOpenId !== '' && m?.id?.open_id === botOpenId
+        const mentioned = !direct && mentions.some(isBot)
+        const names = new Map(mentions.map(m => [m?.key, !isBot(m) && m?.name ? `@${m.name}` : '']))
+        const content = safeJson(message.content) ?? {}
+        const text = String(content.text ?? '').replace(/@_user_\d+/g, key => names.get(key) ?? '').trim()
         const images = []
         if (message.message_type === 'image') {
           const bytes = content.image_key && message.message_id
@@ -191,7 +216,7 @@ export default {
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
         await handlers.onMessage({
-          chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
+          chat: { key: chatId, kind, title: chatId },
           sender: { id: String(sender), name: String(sender) },
           text, images, files: [],
           ...(message.message_type === 'image' && !images.length ? { mediaFailed: true } : {}),
@@ -202,8 +227,11 @@ export default {
         const event = payload.event ?? {}
         const action = event.action ?? event.actions?.[0] ?? {}
         const data = action.value ?? action.action_data?.value ?? action.action_data ?? {}
+        const key = String(event.context?.open_chat_id ?? event.message?.chat_id ?? '')
+        const typeHint = event.context?.chat_type ?? event.message?.chat_type
+        const kind = chatKinds.get(key) ?? (typeHint && typeHint !== 'p2p' ? 'group' : 'direct')
         await handlers.onAction({
-          chat: { key: String(event.context?.open_chat_id ?? event.message?.chat_id ?? ''), kind: 'direct', title: '' },
+          chat: { key, kind, title: '' },
           sender: { id: String(event.operator?.open_id ?? event.user_id ?? ''), name: '' },
           data: String(typeof data === 'object' ? (data.v ?? JSON.stringify(data)) : data),
           messageId: String(event.message_id ?? event.context?.open_message_id ?? ''),
@@ -293,9 +321,8 @@ export default {
       let attempt = 0
       while (!stopped) {
         try {
-          const token = await freshToken()
-          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { signal }).catch(() => ({}))
-          botOpenId = String(me?.bot?.open_id ?? me?.open_id ?? '')
+          await freshToken()
+          await identify()
           break
         } catch (error) {
           if (stopped) return

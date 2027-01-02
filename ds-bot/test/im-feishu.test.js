@@ -483,3 +483,61 @@ test('a receive-only Feishu connection refreshes before downloading an image', a
   assert.equal(authorization, `Bearer ${fake.tokens[1]}`)
   assert.equal(events[0].images[0].mediaType, 'image/gif')
 })
+
+const groupText = (id, mentions, text) => message({
+  chat_type: 'group', chat_id: 'oc_group', message_id: id, message_type: 'text',
+  mentions, content: JSON.stringify({ text }),
+})
+const other = { key: '@_user_1', id: { open_id: 'ou_other' }, name: 'Alex' }
+const bot = { key: '@_user_2', id: { open_id: 'ou_bot' } }
+
+test('Feishu group mentions follow bot identity, never placeholder position', async t => {
+  const messages = []
+  const { fake } = await connected(t, () => undefined, { onMessage: msg => messages.push(msg) })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', groupText('one', [other], '@_user_1 stop')))
+  fake.push(ws, fake.dataFrame('event', groupText('two', [other, bot], '@_user_2 ask @_user_1')))
+  assert.ok(await until(() => messages.length === 2))
+  assert.equal(messages[0].mentioned, false)
+  assert.equal(messages[1].mentioned, true)
+  assert.equal(messages[1].text, 'ask @Alex')
+})
+
+test('Feishu checks and connections recognize nested bot info', async t => {
+  const info = { code: 0, data: { bot: { open_id: 'ou_bot', app_name: 'Nested' } } }
+  const messages = []
+  const { fake } = await connected(t, path => path.endsWith('/info') ? Response.json(info) : undefined,
+    { onMessage: msg => messages.push(msg) })
+  const ws = await until(() => fake.sockets[0])
+  fake.replies['/open-apis/bot/v3/info'] = { result: info }
+  assert.deepEqual((await feishu.check(FIELDS, env(fake))).account, { id: 'ou_bot', name: 'Nested' })
+  fake.push(ws, fake.dataFrame('event', groupText('two', [bot], '@_user_2 ping')))
+  assert.ok(await until(() => messages[0]))
+  assert.equal(messages[0].mentioned, true)
+})
+
+test('Feishu ignores unverified mentions and recovers after bot info becomes available', async t => {
+  let calls = 0
+  const messages = []
+  const { fake } = await connected(t, path => {
+    if (path.endsWith('/info') && ++calls <= 2) return new Response('{}', { status: 503 })
+  }, { onMessage: msg => messages.push(msg) })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', groupText('one', [other], '@_user_1 stop')))
+  fake.push(ws, fake.dataFrame('event', groupText('two', [bot], '@_user_2 ping')))
+  assert.ok(await until(() => messages.length === 2))
+  assert.deepEqual(messages.map(m => m.mentioned), [false, true])
+  assert.equal(calls, 3)
+})
+
+test('Feishu card actions retain group context across interleaved chats', async t => {
+  const actions = []
+  const { fake } = await connected(t, () => undefined, { onAction: action => actions.push(action) })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', groupText('one', [bot], '@_user_2 poll')))
+  for (const context of [{ open_chat_id: 'oc_group' }, { open_chat_id: 'oc_dm', chat_type: 'p2p' }, { open_chat_id: 'oc_new', chat_type: 'group' }]) {
+    fake.push(ws, fake.dataFrame('card', { event: { context, action: { value: { v: 'yes' } } } }))
+  }
+  assert.ok(await until(() => actions.length === 3))
+  assert.deepEqual(Object.fromEntries(actions.map(a => [a.chat.key, a.chat.kind])), { oc_group: 'group', oc_dm: 'direct', oc_new: 'group' })
+})
