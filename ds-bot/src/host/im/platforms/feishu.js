@@ -28,98 +28,126 @@ const uvarint = (value) => {
   return bytes
 }
 const field = (number, wire, bytes) => {
-  const tag = uvarint((number << 3) | wire)
-  if (wire === 0) return [...tag, ...uvarint(bytes)]
-  const body = typeof bytes === 'string' ? [...Buffer.from(bytes, 'utf8')] : [...bytes]
-  return [...tag, ...uvarint(body.length), ...body]
+  const tag = Buffer.from(uvarint((number << 3) | wire))
+  if (wire === 0) return Buffer.concat([tag, Buffer.from(uvarint(bytes))])
+  const body = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? '')
+  return Buffer.concat([tag, Buffer.from(uvarint(body.length)), body])
 }
-const encodeHeader = ({ key, value }) => [...field(1, 2, key), ...field(2, 2, value)]
+const encodeHeader = ({ key, value }) => Buffer.concat([field(1, 2, key), field(2, 2, value)])
 export const encodeFrame = (frame) => {
   const out = []
-  if (frame.SeqID !== undefined) out.push(...field(1, 0, frame.SeqID))
-  if (frame.LogID !== undefined) out.push(...field(2, 0, frame.LogID))
-  if (frame.service !== undefined) out.push(...field(3, 0, frame.service))
-  if (frame.method !== undefined) out.push(...field(4, 0, frame.method))
-  for (const header of frame.headers ?? []) out.push(...field(5, 2, encodeHeader(header)))
-  if (frame.payloadEncoding !== undefined) out.push(...field(6, 2, frame.payloadEncoding))
-  if (frame.payloadType !== undefined) out.push(...field(7, 2, frame.payloadType))
-  if (frame.payload !== undefined) out.push(...field(8, 2, frame.payload))
-  if (frame.LogIDNew !== undefined) out.push(...field(9, 2, frame.LogIDNew))
-  return Buffer.from(out)
+  if (frame.SeqID !== undefined) out.push(field(1, 0, frame.SeqID))
+  if (frame.LogID !== undefined) out.push(field(2, 0, frame.LogID))
+  if (frame.service !== undefined) out.push(field(3, 0, frame.service))
+  if (frame.method !== undefined) out.push(field(4, 0, frame.method))
+  for (const header of frame.headers ?? []) out.push(field(5, 2, encodeHeader(header)))
+  if (frame.payloadEncoding !== undefined) out.push(field(6, 2, frame.payloadEncoding))
+  if (frame.payloadType !== undefined) out.push(field(7, 2, frame.payloadType))
+  if (frame.payload !== undefined) out.push(field(8, 2, frame.payload))
+  if (frame.LogIDNew !== undefined) out.push(field(9, 2, frame.LogIDNew))
+  return Buffer.concat(out)
 }
-export const decodeFrame = (buffer) => {
-  const frame = { headers: [] }
+
+function readFields(buffer, visit) {
   let at = 0
   const varint = () => {
     let value = 0n
-    let shift = 0n
-    while (at < buffer.length) {
-      const byte = buffer[at]
-      at += 1
+    for (let shift = 0n; shift <= 63n && at < buffer.length; shift += 7n) {
+      const byte = buffer[at++]
+      if (shift === 63n && byte > 1) break
       value |= BigInt(byte & 127) << shift
-      if ((byte & 128) === 0) break
-      shift += 7n
+      if (!(byte & 128)) return value
     }
-    return value
+    throw new RangeError('Invalid protobuf varint')
   }
-  const bytes = () => {
-    const length = Number(varint())
-    const part = buffer.subarray(at, at + length)
+  const take = length => {
+    if (length > buffer.length - at) throw new RangeError('Truncated protobuf field')
+    const start = at
     at += length
-    return part
-  }
-  const header = (buf) => {
-    let index = 0
-    const out = {}
-    const v = () => {
-      let value = 0n
-      let shift = 0n
-      while (index < buf.length) {
-        const byte = buf[index]
-        index += 1
-        value |= BigInt(byte & 127) << shift
-        if ((byte & 128) === 0) break
-        shift += 7n
-      }
-      return value
-    }
-    const b = () => {
-      const length = Number(v())
-      const part = buf.subarray(index, index + length)
-      index += length
-      return part
-    }
-    while (index < buf.length) {
-      const tag = Number(v())
-      if (tag >> 3 === 1) out.key = b().toString('utf8')
-      else if (tag >> 3 === 2) out.value = b().toString('utf8')
-      else if ((tag & 7) === 2) b()
-      else if ((tag & 7) === 0) v()
-    }
-    return out
+    return buffer.subarray(start, at)
   }
   while (at < buffer.length) {
     const tag = Number(varint())
-    const number = tag >> 3
+    if (tag < 8 || tag > 0xffffffff) throw new RangeError('Invalid protobuf tag')
     const wire = tag & 7
-    if (wire === 0) {
-      const value = varint()
-      if (number === 1) frame.SeqID = Number(value)
-      else if (number === 2) frame.LogID = Number(value)
+    if (wire === 0) visit(tag >>> 3, varint())
+    else if (wire === 2) visit(tag >>> 3, take(Number(varint())))
+    else if (wire === 1 || wire === 5) take(wire === 1 ? 8 : 4)
+    else throw new RangeError('Unsupported protobuf wire type')
+  }
+}
+
+export const decodeFrame = buffer => {
+  const frame = { headers: [] }
+  readFields(buffer, (number, value) => {
+    if (typeof value === 'bigint') {
+      // The ACK echoes both unsigned IDs, including values above MAX_SAFE_INTEGER.
+      if (number === 1) frame.SeqID = value
+      else if (number === 2) frame.LogID = value
       else if (number === 3) frame.service = Number(value)
       else if (number === 4) frame.method = Number(value)
-    } else if (wire === 2) {
-      const value = bytes()
-      if (number === 5) frame.headers.push(header(value))
-      else if (number === 6) frame.payloadEncoding = value.toString('utf8')
-      else if (number === 7) frame.payloadType = value.toString('utf8')
-      else if (number === 8) frame.payload = Buffer.from(value)
-      else if (number === 9) frame.LogIDNew = value.toString('utf8')
-    }
-  }
+    } else if (number === 5) {
+      const header = { key: '', value: '' }
+      readFields(value, (key, bytes) => {
+        if (typeof bytes === 'bigint') return
+        if (key === 1) header.key = bytes.toString('utf8')
+        if (key === 2) header.value = bytes.toString('utf8')
+      })
+      frame.headers.push(header)
+    } else if (number === 6) frame.payloadEncoding = value.toString('utf8')
+    else if (number === 7) frame.payloadType = value.toString('utf8')
+    else if (number === 8) frame.payload = Buffer.from(value)
+    else if (number === 9) frame.LogIDNew = value.toString('utf8')
+  })
   return frame
 }
-// ---------------------------------------------------------------------------
+
+const MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+const MAX_BUFFERED_BYTES = 16 * 1024 * 1024
+const decimal = value => /^\d+$/.test(value?.trim()) ? Number(value) : NaN
+
+function fragmentReader() {
+  const parts = new Map()
+  let total = 0
+  const remove = id => {
+    const entry = parts.get(id)
+    if (!entry) return
+    total -= entry.bytes
+    parts.delete(id)
+    return entry
+  }
+  return (frame, type) => {
+    const header = key => frame.headers.find(h => h.key === key)?.value
+    const id = header('message_id')
+    const sum = decimal(header('sum') ?? '1')
+    const payload = frame.payload ?? Buffer.alloc(0)
+    const now = Date.now()
+    // Take the previous entry out of the budget before replacing or completing it.
+    const prior = remove(id)
+    if (sum === 1) return payload
+    const seq = decimal(header('seq'))
+    if (!id || !(sum >= 2 && sum <= 128 && seq >= 0 && seq <= sum)) return
+    const held = prior && now - prior.at < 30_000 ? prior : { type, sum, bytes: 0, received: new Map() }
+    if (held.type !== type || held.sum !== sum) return
+    const chunks = held.received
+    held.bytes += payload.length - (chunks.get(seq)?.length ?? 0)
+    if (held.bytes > MAX_MESSAGE_BYTES) return
+    chunks.set(seq, payload)
+    // Either 0..sum-1 or 1..sum, never a mixture of the two.
+    if (chunks.has(0) && chunks.has(sum)) return
+    if (chunks.size === sum) {
+      const start = chunks.has(0) ? 0 : 1
+      return Buffer.concat(Array.from({ length: sum }, (_, i) => chunks.get(start + i)))
+    }
+    for (const [oldest, entry] of parts) {
+      if (now - entry.at < 30_000 && parts.size < 500 && total + held.bytes <= MAX_BUFFERED_BYTES) break
+      remove(oldest)
+    }
+    held.at = now
+    parts.set(id, held)
+    total += held.bytes
+  }
+}
 
 export default {
   id: 'feishu',
@@ -145,8 +173,6 @@ export default {
     let botOpenId = ''
     let identifying
     const chatKinds = new Map()
-    // Split data frames reassemble by (sum, seq) until all parts arrive.
-    const parts = new Map()
 
     // Opening the socket and sending to different chats can race the same expiry.
     const freshToken = async () => {
@@ -163,15 +189,6 @@ export default {
 
     const rest = async (path, { method = 'POST', body, delivery } = {}) =>
       api(env, apiBase(env, fields), await freshToken(), path, { method, body, signal, delivery })
-
-    const sendFrame = (buffer) => { if (socket?.readyState === 1) socket.send(buffer) }
-    const pong = (frame) => sendFrame(encodeFrame({ ...frame, headers: frame.headers.map(h => h.key === 'type' ? { key: 'type', value: 'pong' } : h), payload: Buffer.from('pong') }))
-    const ack = (frame, ms) => sendFrame(encodeFrame({
-      ...frame,
-      headers: [...frame.headers.filter(h => h.key !== 'biz_rt'), { key: 'biz_rt', value: String(ms) }],
-      payload: Buffer.from(JSON.stringify({ code: 200, headers: {}, data: '' })),
-      payloadType: 'json',
-    }))
 
     const identify = async () => {
       identifying ??= rest('/open-apis/bot/v3/info', { method: 'GET' })
@@ -276,42 +293,70 @@ export default {
         openFailures += 1
         return
       }
-      socket.addEventListener('message', (event) => {
-        if (stopped || generation !== gen) return
+      const target = socket
+      const current = () => !stopped && generation === gen && socket === target
+      const reconnect = error => {
+        if (!current()) return
+        generation += 1
+        socket = undefined
+        handlers.onStatus(error ? { state: 'retrying', error } : { state: 'connecting' })
+        reconnectTimer = setTimeout(() => { if (!stopped) void open() }, 2000)
+        reconnectTimer.unref?.()
+        try { if (target.readyState !== 3) target.close(4000, 'Reconnect') } catch { /* already closed */ }
+      }
+      const reply = frame => {
+        if (!current() || target.readyState !== 1) return false
+        try {
+          target.send(encodeFrame(frame))
+          return current()
+        } catch {
+          reconnect('Feishu could not send a frame')
+          return false
+        }
+      }
+      // Fragments and ACKs belong to this socket only.
+      const readPayload = fragmentReader()
+      target.addEventListener('message', (event) => {
+        if (!current()) return
         let frame
         try { frame = decodeFrame(Buffer.from(event.data)) } catch { return }
         const type = frame.headers.find(h => h.key === 'type')?.value
-        if (frame.method === 0 && type === 'ping') { pong(frame); return }
-        if (frame.method === 1 && type === 'reconnect') { socket.close(4000, 'Reconnect requested'); return }
-        if (frame.method !== 1 || (type !== 'event' && type !== 'card')) return
-        const messageId = frame.headers.find(h => h.key === 'message_id')?.value ?? ''
-        const sum = Number(frame.headers.find(h => h.key === 'sum')?.value ?? 1)
-        const seq = Number(frame.headers.find(h => h.key === 'seq')?.value ?? 1)
-        ack(frame, 0)
-        if (sum > 1) {
-          const held = parts.get(messageId) ?? { received: new Map(), sum }
-          held.received.set(seq, frame.payload)
-          parts.set(messageId, held)
-          if (held.received.size !== sum) return
-          frame.payload = Buffer.concat([...held.received.keys()].sort((a, b) => a - b).map(s => held.received.get(s)))
-          parts.delete(messageId)
+        if (frame.method === 0 && type === 'ping') {
+          reply({
+            ...frame, payload: Buffer.from('pong'),
+            headers: frame.headers.map(h => h.key === 'type' ? { key: 'type', value: 'pong' } : h),
+          })
+          return
         }
-        // ACK first. A slow image holds only the messages and actions in its own chat.
-        const payload = safeJson(frame.payload?.toString('utf8'))
-        if (!payload || typeof payload !== 'object') return
+        if (frame.method === 1 && type === 'reconnect') { reconnect(); return }
+        if (frame.method !== 1 || (type !== 'event' && type !== 'card')) return
+        // Never dispatch or buffer an unconfirmed frame. The gateway can retry it.
+        if (!reply({
+          ...frame,
+          headers: [...frame.headers.filter(h => h.key !== 'biz_rt'), { key: 'biz_rt', value: '0' }],
+          payload: Buffer.from(JSON.stringify({ code: 200, headers: {}, data: '' })),
+          payloadType: 'json',
+        })) return
+        const bytes = readPayload(frame, type)
+        if (!bytes) return
+        let payload
+        try { payload = JSON.parse(bytes.toString('utf8')) } catch {
+          env.log?.warn?.('ds-bot im: invalid Feishu event JSON')
+          return
+        }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
         const key = String(payload.event?.context?.open_chat_id ?? payload.event?.message?.chat_id ?? '')
         const run = () => dispatch(type, payload)
         void (key ? inOrder(key, run) : run())
           .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
-      socket.addEventListener('open', () => { openFailures = 0; handlers.onStatus({ state: 'ready' }) })
-      socket.addEventListener('close', () => {
-        if (stopped || generation !== gen) return
-        handlers.onStatus({ state: 'connecting' })
-        reconnectTimer = setTimeout(() => { if (!stopped) void open() }, 2000)
-        reconnectTimer.unref?.()
+      target.addEventListener('open', () => {
+        if (!current()) return
+        openFailures = 0
+        handlers.onStatus({ state: 'ready' })
       })
-      socket.addEventListener('error', () => {})
+      target.addEventListener('close', () => reconnect())
+      target.addEventListener('error', () => {})
     }
 
     handlers.onStatus({ state: 'connecting' })
@@ -385,6 +430,7 @@ export default {
         generation += 1
         clearTimeout(reconnectTimer)
         try { socket?.close(1000, 'stop') } catch { /* not open */ }
+        socket = undefined
       },
     }
   },

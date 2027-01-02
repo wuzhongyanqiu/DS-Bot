@@ -541,3 +541,120 @@ test('Feishu card actions retain group context across interleaved chats', async 
   assert.ok(await until(() => actions.length === 3))
   assert.deepEqual(Object.fromEntries(actions.map(a => [a.chat.key, a.chat.kind])), { oc_group: 'group', oc_dm: 'direct', oc_new: 'group' })
 })
+
+test('Feishu frame IDs preserve all 64 bits and malformed wire fields fail closed', () => {
+  const id = 18446744073709551615n
+  const roundTrip = decodeFrame(encodeFrame({ SeqID: id, LogID: id - 2n, payload: Buffer.alloc(200_000) }))
+  assert.equal(roundTrip.SeqID, id)
+  assert.equal(roundTrip.LogID, id - 2n)
+  assert.deepEqual(decodeFrame(Buffer.from([42, 3, 10, 1, 97])).headers, [{ key: 'a', value: '' }])
+  for (const bad of [[8, 128], [42, 2, 10, 5], [66, 7, 97], [8, ...Array(10).fill(128), 0]]) {
+    assert.throws(() => decodeFrame(Buffer.from(bad)), RangeError)
+  }
+})
+
+async function frameSocket(t) {
+  const sockets = []
+  const messages = []
+  const statuses = []
+  class Socket extends EventTarget {
+    readyState = 1
+    constructor() {
+      super()
+      sockets.push(this)
+      queueMicrotask(() => this.dispatchEvent(new Event('open')))
+    }
+    close() { this.readyState = 3; this.dispatchEvent(new Event('close')) }
+    send() {}
+    push(payload, id = 'id', seq, sum = 2, type = 'event') {
+      const headers = [{ key: 'type', value: type }, { key: 'message_id', value: id }]
+      if (seq !== undefined) headers.push({ key: 'sum', value: String(sum) }, { key: 'seq', value: String(seq) })
+      const data = encodeFrame({ method: 1, headers, payload })
+      this.dispatchEvent(new MessageEvent('message', { data }))
+    }
+  }
+  const handle = feishu.connect(FIELDS, {
+    WebSocket: Socket,
+    fetch: async () => Response.json({ tenant_access_token: 'test', data: { URL: 'ws://localhost/' } }),
+  }, {
+    onStatus: status => statuses.push(status.state),
+    onMessage: msg => messages.push(msg.text),
+    onAction: () => messages.push('action'),
+  })
+  t.after(() => handle.stop())
+  const socket = await until(() => sockets[0])
+  return { socket, sockets, messages, statuses, handle }
+}
+
+const eventBytes = text => Buffer.from(JSON.stringify(message({
+  chat_type: 'p2p', chat_id: 'oc_1', message_type: 'text', content: JSON.stringify({ text }),
+})))
+
+test('Feishu dispatch requires a successful ACK on the current socket', async t => {
+  const { socket, sockets, messages, statuses } = await frameSocket(t)
+  socket.readyState = 2
+  socket.push(eventBytes('unconfirmed'))
+  socket.push(eventBytes('unconfirmed'), 'card', undefined, 1, 'card')
+  socket.readyState = 1
+  socket.send = () => { throw new Error('closed') }
+  socket.push(eventBytes('failed'))
+  assert.ok(statuses.includes('retrying'))
+  const next = await until(() => sockets[1])
+  assert.ok(next)
+  socket.send = () => {}
+  socket.readyState = 1
+  socket.push(eventBytes('late'))
+  next.push(eventBytes('confirmed'))
+  assert.ok(await until(() => messages.length > 0))
+  assert.deepEqual(messages, ['confirmed'])
+})
+
+test('Feishu isolates fragments by socket and type and rejects invalid sequences', async t => {
+  const { socket, sockets, messages } = await frameSocket(t)
+  const data = eventBytes('split')
+  for (const [id, seq, sum] of [['', 0, 2], ['mixed', 0, 2], ['count', 0, 3], ['invalid', '0x0', 2]]) {
+    socket.push(data, id, seq, sum)
+    socket.push(Buffer.alloc(0), id, id === 'mixed' ? 2 : 1)
+  }
+  socket.push(data, 'type', 0)
+  socket.push(Buffer.alloc(0), 'type', 1, 2, 'card')
+  socket.push(data, 'old', 0)
+  socket.close()
+  const next = await until(() => sockets[1])
+  assert.ok(next)
+  next.push(Buffer.alloc(0), 'old', 1)
+  next.push(data.subarray(5), 'new', 2)
+  next.push(data.subarray(0, 5), 'new', 1)
+  next.push(eventBytes('empty tail'), 'zero', 0)
+  next.push(undefined, 'zero', 1)
+  assert.ok(await until(() => messages.length >= 2))
+  assert.deepEqual(messages, ['split', 'empty tail'])
+})
+
+test('Feishu completing a fragment frees space before evicting unrelated messages', async t => {
+  const { socket, messages } = await frameSocket(t)
+  const bytes = 4 * 1024 * 1024
+  const block = Buffer.alloc(bytes, 32)
+  const text = eventBytes('kept')
+  socket.push(text, 'oldest', 0)
+  socket.push(block, 'pad1', 0)
+  socket.push(block, 'pad2', 0)
+  socket.push(block.subarray(text.length + 1), 'pad3', 0)
+  socket.push(Buffer.from(' '), 'last', 0)
+  socket.push(eventBytes('done'), 'last', 1)
+  socket.push(Buffer.alloc(0), 'oldest', 1)
+  socket.push(block, 'oversize', 0)
+  socket.push(eventBytes('too big'), 'oversize', 1)
+  socket.push(eventBytes('end'))
+  assert.ok(await until(() => messages.includes('end')))
+  assert.deepEqual(messages, ['done', 'kept', 'end'])
+})
+
+test('stopping Feishu closes the active socket and ignores late frames', async t => {
+  const { socket, handle, messages } = await frameSocket(t)
+  handle.stop()
+  assert.equal(socket.readyState, 3)
+  socket.push(eventBytes('stopped'))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(messages, [])
+})
